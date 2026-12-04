@@ -59,6 +59,15 @@ static bool f22_enabled(const char *arg) {
     uint32_t enabled = 0;
     return PE_parse_boot_argn(arg, &enabled, sizeof(enabled)) && enabled == 1 && redwood_f22_board();
 }
+extern int redwood_f22_charger_transfer(uint8_t reg,uint8_t *value,bool write);
+int redwood_f22_charger_access(uint8_t reg,uint8_t *value,bool write);
+int redwood_f22_charger_access(uint8_t reg,uint8_t *value,bool write) {
+    if(!redwood_f22_board()||!value||reg>0x0b||(write&&reg>7))return EINVAL;
+    lck_mtx_lock(&f22_mutex);
+    int error=redwood_f22_charger_transfer(reg,value,write);
+    lck_mtx_unlock(&f22_mutex);
+    return error;
+}
 static bool f22_video(void) {
     return f22_enabled("f22_ui") && vinfo.v_baseaddr && vinfo.v_width == F22_WIDTH &&
         vinfo.v_height == F22_HEIGHT && vinfo.v_depth == 32 && vinfo.v_rowbytes == F22_STRIDE;

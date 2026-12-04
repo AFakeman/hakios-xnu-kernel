@@ -37,6 +37,13 @@
 #include <sys/systm.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern bool redwood_f22_board(void);
+extern int redwood_f22_charger_access(uint8_t reg, uint8_t *value, bool write);
+
+#define F22_GPIO_BASE           0x10005000ULL
+#define F22_CHG_EN_PIN          153u
+#define GPIO_DIN(pin)           (0x200u + ((pin) / 32u) * 0x10u)
+#define GPIO_MODE(pin)          (0x300u + ((pin) / 8u) * 0x10u)
 
 #define PWRAP_BASE              0x1000d000ULL
 #define PWRAP_WACS2_CMD         0xc20
@@ -309,11 +316,210 @@ mtkbatt_thread(__unused void *arg, __unused wait_result_t wr)
 	}
 }
 
+/*
+ * F22 Pro: ETA6965 at I2C0/0x6b, active-low CE on GPIO153. f22_charge=1
+ * observes; =2 owns charging and reports to iOS. The I2C0 helper shares the
+ * touch mutex and its quiesce path, including when touch itself is disabled.
+ * ETA6965 V1.2: https://www.eta-semi.com/wp-content/uploads/2022/03/ETA6965-V1.2.pdf
+ * Use this board's 10 mOhm gauge and 2940 mAh cell, not the Infinix profile.
+ * 4.392 V is the stock register setting, below this board's 4.4 V CV limit.
+ * Keep hardware NTC/JEITA, termination, the safety timer and a 40 s watchdog.
+ * No battery temperature is fabricated: the iOS source omits an unknown value.
+ */
+#include "redwood_f22_charge.h"
+extern bool redwood_f22_usb_charge_configured(void);
+extern bool redwood_f22_usb_charge_suspended(void);
+
+static void
+f22_ce(volatile uint32_t *gpio, bool enable)
+{
+	unsigned pin = F22_CHG_EN_PIN, bank = (pin / 32) * 0x10;
+	uint32_t bit = 1u << (pin % 32);
+
+	/* Called only after identification, and only if CE was already GPIO. */
+	gpio[(0x100 + bank + (enable ? 8 : 4)) / 4] = bit;
+	gpio[(bank + 4) / 4] = bit;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
+static bool
+f22_charger_read(uint8_t regs[12])
+{
+	for (unsigned r = 0; r < 12; r++) {
+		if (redwood_f22_charger_access(r, &regs[r], false)) return false;
+	}
+	/* FAULT returns the latched fault first, then the current fault. Keep both
+	 * for this poll so a safety timer fault is never restarted by a retry. */
+	uint8_t live = 0;
+	if (redwood_f22_charger_access(9, &live, false)) return false;
+	regs[9] |= live;
+	return (regs[11] & 0x7c) == F22_CHARGER_ID;
+}
+
+static bool
+f22_charger_update(unsigned reg, uint8_t mask, uint8_t want)
+{
+	uint8_t old = 0, got = 0;
+	if (redwood_f22_charger_access(reg, &old, false)) return false;
+	uint8_t value = (old & ~mask) | (want & mask);
+	if (value != old && redwood_f22_charger_access(reg, &value, true)) return false;
+	return !redwood_f22_charger_access(reg, &got, false) && (got & mask) == (want & mask);
+}
+
+static bool
+f22_charger_feed(void)
+{
+	uint8_t control = 0;
+	if (redwood_f22_charger_access(1, &control, false)) return false;
+	control |= 0x40; /* feed the watchdog; self-clearing */
+	return !redwood_f22_charger_access(1, &control, true);
+}
+
+static bool
+f22_charger_configure(unsigned input_ma)
+{
+	unsigned charge_ma = input_ma >= 1500 ? 1500 : 480;
+	/* Do not reset the chip or toggle CHG_CONFIG every poll: that would restart
+	 * the safety timer. Leave BATFET and the source detection circuitry alone. */
+	if (!f22_charger_update(0, 0x9f, (input_ma - 100) / 100) ||
+	    !f22_charger_update(2, 0x3f, charge_ma / 60) ||
+	    !f22_charger_update(3, 0xff, 0x22) || /* precharge/termination 180 mA */
+	    !f22_charger_update(4, 0xf8, 0x88) || /* VREG 4.392 V */
+	    !f22_charger_update(5, 0xbf, 0x9d) || /* term, watchdog 40 s, safety 10 h, 90 C */
+	    !f22_charger_update(1, 0x30, 0x10)) return false; /* OTG off, charge on */
+	return f22_charger_feed();
+}
+
+static int32_t
+f22_voltage_percent(int32_t mv)
+{
+	/* Rough fallback only when Android left no usable RTC SOC. No vendor curve. */
+	int32_t pct = (mv - 3400) * 10000 / (4392 - 3400);
+	return pct < 0 ? 0 : pct > 10000 ? 10000 : pct;
+}
+
+static void
+f22_charge_thread(__unused void *arg, __unused wait_result_t wr)
+{
+	volatile uint32_t *gpio = (volatile uint32_t *)ml_io_map(F22_GPIO_BASE, 0x1000);
+	uint32_t level = 1, looks = 0, previous_charge = 0;
+	uint16_t rtc = 0;
+	int64_t charge_pah = 0;
+	int32_t initial_soc = -1;
+	bool counted = false, owned = false, safety_fault = false, was_external = false;
+
+	PE_parse_boot_argn("f22_charge", &level, sizeof(level));
+	pwrap = (volatile uint32_t *)ml_io_map(PWRAP_BASE, 0x1000);
+	if (!gpio || !pwrap) {
+		printf("f22charge: cannot map GPIO or PMIC wrapper\n");
+		return;
+	}
+	if (pmic_read(MT6358_RTC_AL_MTH, &rtc) && ((rtc >> 8) & 0x7f) <= 100 && (rtc & 0x8000))
+		initial_soc = ((rtc >> 8) & 0x7f) * 100;
+	printf("f22charge: mode %u, RTC SOC %d, 10 mOhm gauge, %d uAh cell\n", level, initial_soc, F22_CELL_UAH);
+
+	for (;; delay_for_interval(2000, NSEC_PER_MSEC)) {
+		uint8_t regs[12] = {0};
+		bool chip = f22_charger_read(regs);
+		uint16_t chr = 0;
+		int16_t current = 0;
+		uint32_t charge = 0;
+		unsigned mode = (gpio[GPIO_MODE(F22_CHG_EN_PIN) / 4] >> ((F22_CHG_EN_PIN % 8) * 4)) & 0xf;
+		bool detected = pmic_read(MT6358_CHR_CON0, &chr);
+		bool gauged = gauge_latch(&current, &charge);
+		bool external = chip ? (regs[10] & 0x80) != 0 : detected && (chr & CHR_CON0_CHRDET);
+		unsigned input_ma = f22_input_ma(regs[8] >> 5, redwood_f22_usb_charge_configured(), redwood_f22_usb_charge_suspended());
+		bool enabled = false;
+
+		if (level == 2 && mode == 0) {
+			if (!external && chip) safety_fault = false;
+			if (chip && (regs[9] & 0x30) == 0x30) safety_fault = true;
+			if (chip && !owned) { f22_ce(gpio, false); owned = true; }
+			if (owned) {
+				/* HIZ can clear PG. On resume, restore the granted input limit
+				 * before waiting for PG again; keep CE disabled until then. */
+				if (chip && external && input_ma && (regs[0] & 0x80)) {
+					f22_ce(gpio, false);
+					if (!f22_charger_update(0, 0x9f, (input_ma - 100) / 100)) chip = false;
+				}
+				if (chip && input_ma && !safety_fault && f22_charge_allowed(regs[8], regs[9]))
+					enabled = f22_charger_configure(input_ma);
+				if (chip && !input_ma) {
+					/* A suspended SDP supplies no current. Keep HIZ from being
+					 * undone by the watchdog's return to default settings. */
+					(void)f22_charger_feed();
+					(void)f22_charger_update(0, 0x80, 0x80);
+				}
+				f22_ce(gpio, enabled);
+				/* Report the post-configuration status, never an old charging bit. */
+				if (enabled) {
+					chip = f22_charger_read(regs);
+					if (chip && (regs[9] & 0x30) == 0x30) safety_fault = true;
+					if (!chip || !f22_charge_allowed(regs[8], regs[9])) {
+						enabled = false; f22_ce(gpio, false);
+					}
+				}
+			}
+		}
+		if (level == 1 || looks % 15 == 0 || external != was_external || !chip) {
+			unsigned ce = (gpio[GPIO_DIN(F22_CHG_EN_PIN) / 4] >> (F22_CHG_EN_PIN % 32)) & 1;
+			printf("f22charge: CE mode=%u level=%u cable=%u enabled=%u input=%u mA chip=%u safety=%u; regs %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+			    mode, ce, external, enabled, input_ma, chip, safety_fault, regs[0], regs[1], regs[2], regs[3], regs[4], regs[5], regs[6], regs[7], regs[8], regs[9], regs[10], regs[11]);
+		}
+		was_external = external;
+		if (level == 1) {
+			printf("f22charge: gauge=%u current_raw=%d charge_raw=%#x\n", gauged, current, charge);
+		} else {
+			int32_t raw = batadc_convert();
+			int32_t mv = raw < 0 ? 0 : (int32_t)((int64_t)raw * COUNT_NV / 1000000);
+			if (mv >= 2500 && mv <= 4700) {
+				struct redwood_battery_state b = { .size = sizeof(b) };
+				if (!counted && gauged) {
+					counted = true; previous_charge = charge;
+					if (initial_soc < 0) initial_soc = f22_voltage_percent(mv);
+				}
+				if (gauged && counted) {
+					/* Accumulate pAh so polling does not discard fractional uAh. */
+					charge_pah += f22_charge_delta_pah(charge, previous_charge);
+					previous_charge = charge;
+				}
+				b.percent_hundredths = initial_soc < 0 ? f22_voltage_percent(mv) :
+				    initial_soc + (int32_t)(charge_pah / ((int64_t)F22_CELL_UAH * 100));
+				b.percent_hundredths = b.percent_hundredths < 0 ? 0 : b.percent_hundredths > 10000 ? 10000 : b.percent_hundredths;
+				b.voltage_uv = mv * 1000;
+				b.current_ua = gauged ? f22_current_ua((uint16_t)current) : 0;
+				b.temperature_hundredths = -27300; /* not measured */
+				b.present = 1; b.external = external;
+				unsigned phase = (regs[8] >> 3) & 3;
+				b.status = !external ? 2 : enabled && chip && phase == 3 ? 4 :
+				    enabled && chip && (phase == 1 || phase == 2) && gauged && b.current_ua > 0 ? 1 : 3;
+				if (b.status == 4) b.percent_hundredths = 10000;
+				b.full_uah = b.design_uah = F22_CELL_UAH;
+				b.charge_uah = (int32_t)((int64_t)F22_CELL_UAH * b.percent_hundredths / 10000);
+				b.usb_type = (regs[8] >> 5) == 1 ? 1 : (regs[8] >> 5) == 2 ? 3 : (regs[8] >> 5) == 3 ? 2 : 0;
+				b.usb_voltage_uv = external ? 5000000 : 0;
+				b.usb_current_ua = external && chip ? (100 + (regs[0] & 31) * 100) * 1000 : 0;
+				redwood_battery_report(&b);
+				if (looks % 5 == 0) printf("f22charge: battery %d.%02d%% %d mV %d uA status=%d gauge=%u charge_raw=%#x delta=%lld uAh\n",
+				    b.percent_hundredths / 100, b.percent_hundredths % 100, mv, b.current_ua, b.status, gauged, charge, charge_pah / 1000000);
+			}
+		}
+		looks++;
+	}
+}
+
 void
 redwood_mtkbatt_init(void)
 {
 	uint32_t level = 0;
 	thread_t thread;
+
+	if (redwood_f22_board() && PE_parse_boot_argn("f22_charge", &level, sizeof(level)) && (level == 1 || level == 2)) {
+		if (kernel_thread_start(f22_charge_thread, NULL, &thread) == KERN_SUCCESS) {
+			thread_deallocate(thread);
+		}
+		return;
+	}
 
 	if (!PE_parse_boot_argn("mtkbatt", &level, sizeof(level)) || level < 1) {
 		return;

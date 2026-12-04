@@ -13,6 +13,7 @@ for once over `adb`.
 | SoC | MediaTek MT6768: 6 Cortex-A55 (cores 0–5) and 2 Cortex-A75 (6–7) | `loader_return.c`, `f22loader.c` (bring-up order `0,7,6,1,2,3,4,5`) |
 | RAM | 4 GiB of DRAM; XNU gets 2046 MiB in one block from `0xc0000000` | `f22loader.c` (`MEM_SIZE`) |
 | PMIC | MT6358, through the PMIC wrapper at `0x1000d000` | shared X6826B code |
+| Charger | ETA6965 on I2C0, address `0x6b`, active-low enable GPIO153; shared SDA82/SCL83 with touch | `redwood_mtkbatt.c`, I2C0 through `redwood_gsl1691.c` |
 | Panel | 640×960, 32 bpp, refreshed every 17.85 ms (56 Hz); LK's framebuffer at `0x7e9c0000` | `MiniIOMobileFramebuffer.cpp` |
 | Backlight | display PWM at `0x1100e000` | `redwood_f22.c` |
 | Touch | GSL1691 on bit-banged I2C (SDA GPIO82, SCL GPIO83, address `0x40`), reset GPIO52, interrupt GPIO1 (EINT 1), power VLDO28 | `redwood_gsl1691.c` |
@@ -43,6 +44,10 @@ Seen on the phone with every working feature's boot arguments on ("Build and run
 - [x] The kernel's log live over USB
 - [x] The speaker: iOS's sounds through the audio server (tones, system sounds, keyboard clicks, sound files), the
   amplifier switched on at the first sound and off 2 s after the last (`f22_audio=3`)
+- [x] Charging from an enumerated USB host (500 mA input) and a detected CDP (1500 mA input), with positive battery
+  current and an increasing fuel-gauge counter;
+  battery percentage, voltage, current and charging state reach iOS through its power source (`f22_charge=2`);
+  cable unplug/replug works (confirmed on the phone by the user)
 - [x] Back to Android: shutting iOS down, or the loader's timer, warm-resets into Android with the log kept in pstore
 
 Partly, or with known faults:
@@ -56,7 +61,7 @@ Partly, or with known faults:
 - [ ] The speaker plays without the amplifier's DSP (Awinic's speaker protection and tuning from the `acf`), 6 dB
   under Android's level; a few underruns of the DL1 ring a stretch, not heard
 
-Not working or not ported: the microphone, the earpiece and headphones (the MT6358's codec); the front camera; charging; the modem (cellular);
+Not working or not ported: the microphone, the earpiece and headphones (the MT6358's codec); the front camera; the modem (cellular);
 Bluetooth; Metal; sensors; RAM above 2 GiB.
 
 ## Where things live
@@ -143,7 +148,7 @@ CAMERA=1 WIFI=1 userland/build_f22pro.sh
 #    (XNU_ARGS on one line: a line break inside it breaks the loader's build)
 ARGS="cpus=8 small_cores_after=0 f22_wdtfeed=1 f22_emmc=1 fbwidth=640 fbheight=960 fb_threads=1 f22_input=1 f22_fka=1"
 ARGS="$ARGS f22_touch=5 f22_backlight=1 f22_ovlclean=1 mali=1 mtk_cpufreq=4 f22_teint=1 mali_mhz=850 mali_irq=1 fb_flip=1"
-ARGS="$ARGS fb_queue=1 fb_vsync=1 fb_hz=56 connsys_step=17 f22_usb=2 f22_cam=6 f22_ident=x f22_audio=3"
+ARGS="$ARGS fb_queue=1 fb_vsync=1 fb_hz=56 connsys_step=17 f22_usb=2 f22_cam=6 f22_ident=x f22_audio=3 f22_charge=2"
 LOADER_ONLY=0 CHECKPOINT=0 CORES=8 CORE_ORDER=0,7,6,1,2,3,4,5 ROOT_EMMC=1 MEM_SIZE=0x7fe00000ULL RETURN_AFTER=600 \
   XNU_ARGS="$ARGS" RAMDISK="$PWD/userland/root.apfs" mtkloader/build_f22loader.sh
 CHECKPOINT=0 python3 mtkloader/validate_f22loader.py
@@ -200,6 +205,7 @@ All opt-in. A value that maps the X6826B's registers (`touchscreen=2`, `buttons=
 | `fb_flip=1 fb_queue=1` | Page flipping between two pictures in LK's framebuffer reservation (0x7e9c0000, 0x840000 bytes) instead of copying, one swap queued |
 | `fb_vsync=1 fb_hz=56` | With `fb_flip=1`: flips on RDMA0's frame-start interrupt (SPI 231) instead of the driver's own 60 Hz beat; the F22 panel refreshes every 17.85 ms, so CoreAnimation is told 56 Hz (`MiniIOMobileFramebuffer.cpp`; `fb_vprobe=1` measures the refresh) |
 | `f22_usb=2` | The kernel's log over USB (`redwood_musb.c`): a full-speed CDC-ACM serial port (VID 0x1209, PID 0x0001) on the MT6768's MUSB controller, polled every millisecond; every character of the log from early boot, kept in an 8 MiB ring until the Mac opens the port. `f22_usb=1` only logs the controller's registers; `f22_usb=3` adds 30000 numbered test lines once the port is open |
+| `f22_charge=1` / `2` | ETA6965: 1 observes CE, charger registers, cable detection and the raw fuel gauge every 2 s; 2 controls charging and reports the battery to iOS. Takes precedence over `mtkbatt`. An SDP gets 100 mA until USB configuration, then 500 mA (`f22_usb=2`); USB suspend puts the input in HIZ. BC1.2 CDP/DCP use up to 1500 mA, unclassified adapters 500 mA. SDP and CDP are verified; DCP and unclassified supplies remain unverified. |
 | `connsys_step=17` | Wi-Fi: the reference's Infinix MT6768 driver (`redwood_connsys.c`, `redwood_mtkwifi.c`; same CONNSYS, MT6631 radio and firmware files). Powers CONNSYS up, loads its firmware from the small image's `fw/` (`redwood_connsys.c`), scans, and joins the network in `fw/network` with WPA2; iOS's wifid, configd and the rest do DHCP, DNS and HTTPS. Needs a root image built with `WIFI=1` |
 | `f22_gpu_mhz=N` | With `f22_gpu=3` or `4`: move the GPU onto MFGPLL, stepping through 299/586/850 MHz up to N (at most 850, LK's 0.8 V), each measured by the GPU's cycle counter and checked with the job chain |
 | `f22_cam=6` | The back camera for iOS: `/dev/redwood-camera` (the reference's interface, RAW10 frames at 30 fps), plus the loader's `/arm-io/isp` and `/product/camera`. Needs a root built with `CAMERA=1` (mediaserverd and `libredwood-media`) |
@@ -246,6 +252,18 @@ Measured on the phone; what a driver relies on.
 - **Storage.** `super` is `mmcblk0p44`, 8 GiB from whole-disk byte `0x3a000000`. Both LP metadata slots allocate
   nothing past super-relative byte 4,087,844,864 (the inactive `system_b` included). The system span starts at
   super-relative `0x120000000` and is 2.5 GiB; an OTA could reclaim it.
+- **Charging.** ETA6965 reads back part ID `0x3c` in register `0x0b`. Its I2C transactions take the F22 mutex,
+  restore SDA82/SCL83 after each request and use touch's bus recovery on return to Android. `f22_charge=2`
+  checks the ID and every setting's readback before pulling CE low; an I2C error after takeover disables CE.
+  It feeds the 40 s charger watchdog every 2 s, keeps hardware NTC/JEITA, termination and the 10 h safety timer,
+  and latches a safety-timer fault until a cable removal is observed. Regulation is 4.392 V (the stock setting,
+  below the device tree's 4.4 V limit); charge current is 480 mA on a host or unknown adapter, 1500 mA on CDP/DCP.
+  The register definitions come from [ETA's datasheet](https://www.eta-semi.com/wp-content/uploads/2022/03/ETA6965-V1.2.pdf).
+  This phone's gauge sense resistor is 10 mOhm: current is one's complement, 381.47 µA/count; the counter changes
+  by 0.0529819 µAh/count. SOC starts with Android's RTC percentage and tracks charge against a nominal 2940 mAh;
+  without a valid RTC value it uses a rough voltage estimate. Temperature is unknown and omitted from the iOS
+  power source. On the host, boot and rendering loads can briefly draw more than the 500 mA input supplies:
+  iOS is told "charging" only while measured battery current is positive and the charger reports a charge phase.
 - **How iOS reaches the drivers.** backboardd gets touch and keys from `/dev/redwood-touch` through `libredwood`'s
   virtual HID service (`redwood_touch_post()` must not be called from an interrupt). It switches the display with
   the framebuffer's selector 12 (0 off, 1 on), after setting `DisplayBrightnessFactorWithFade` (0.05 dim, 0 lock, 1
@@ -258,7 +276,9 @@ Measured on the phone; what a driver relies on.
 - Audio: the microphone, the earpiece and headphones (the MT6358's codec); the amplifier's DSP firmware and
   configuration from the acf (speaker protection, tuning) instead of the bypass.
 - The front camera; the back camera's orientation (its picture is upside down).
-- Charging.
+- Charging: verify USB suspend/resume, DCP wall supplies and unclassified adapters on the phone; run a full
+  charge/termination/recharge cycle and temperature-fault tests. Read the actual battery temperature; calibrate
+  the SOC fallback and learned capacity (the source currently uses nominal capacity).
 - The modem: calls, SMS and mobile data.
 - Bluetooth (on CONNSYS, beside Wi-Fi).
 - The Wi-Fi signal strength, which iOS always shows at its weakest.

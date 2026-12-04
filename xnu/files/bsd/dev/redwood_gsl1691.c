@@ -175,6 +175,28 @@ static void bus_release(void) {
  * watchdog resets the phone, which is what one run observed. */
 void redwood_f22_touch_quiesce(void);
 static volatile uint32_t quiesced;
+/* I2C0's other client. The F22 mutex is held by the wrapper in redwood_f22.c,
+ * just as for every touch request. Use a repeated START for charger reads.
+ * Sharing this bus also shares the return-to-Android recovery path below. */
+int redwood_f22_charger_transfer(uint8_t reg,uint8_t *value,bool write);
+int redwood_f22_charger_transfer(uint8_t reg,uint8_t *value,bool write) {
+    if(quiesced)return ENXIO;
+    if(!gpio)gpio=ml_io_map(0x10005000,0x1000);
+    if(!gpio)return ENOMEM;
+    bus_acquire();
+    int ok=start_bus();
+    if(ok)ok=send_byte(CHARGER_ADDR<<1);
+    if(ok)ok=send_byte(reg);
+    if(write) {
+        if(ok)ok=send_byte(*value);
+    } else {
+        if(ok)ok=start_bus();
+        if(ok)ok=send_byte(CHARGER_ADDR<<1|1);
+        if(ok)ok=read_byte(value,0);
+    }
+    stop_bus();bus_release();
+    return ok?0:EIO;
+}
 void redwood_f22_touch_quiesce(void) {
     quiesced=1;
     if(!gpio||!bus_held)return;

@@ -17,6 +17,7 @@
 #include <sys/systm.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern bool redwood_f22_board(void);
 
 #define LOADER_BATTERY_MAGIC            0x2154544142574452ULL
 #define LOADER_BATTERY_VERSION          1
@@ -136,7 +137,7 @@ redwood_battery_report(const struct redwood_battery_state *b)
 	battery_soc_percent = percent < 0 ? 0 : percent > 100 ? 100 : percent;
 	battery_voltage_mv = b->voltage_uv / 1000;
 	battery_current_ma = b->current_ua / 1000;
-	battery_temperature_c = (b->temperature_hundredths + 50) / 100;
+	battery_temperature_c = b->temperature_hundredths == -27300 ? -273 : (b->temperature_hundredths + 50) / 100;
 	battery_present = b->present != 0;
 	battery_charger_present = b->external != 0;
 	battery_charging = b->status == 1;      /* POWER_SUPPLY_STATUS_CHARGING */
@@ -151,7 +152,7 @@ redwood_battery_report(const struct redwood_battery_state *b)
 	if (b->cycles > 0) {
 		battery_cycles = b->cycles;
 	}
-	battery_source_dsp = 1;
+	battery_source_dsp = redwood_f22_board() ? 0 : 1;
 	battery_updates++;
 	RedwoodBatteryReport(b, sizeof(*b));
 }

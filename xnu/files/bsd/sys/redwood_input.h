@@ -64,7 +64,7 @@ struct redwood_battery_state {
 	int32_t percent_hundredths;     /* the charge, 0..10000 */
 	int32_t voltage_uv;
 	int32_t current_ua;             /* more than 0 while the battery takes charge */
-	int32_t temperature_hundredths; /* of a degree Celsius */
+	int32_t temperature_hundredths; /* of a degree Celsius; -27300 if unknown */
 	int32_t present;                /* 1 if there is a battery */
 	int32_t external;               /* 1 if a charger or a computer is on the USB port */
 	int32_t status;                 /* Linux's POWER_SUPPLY_STATUS_*: 1 charging, 2 discharging, 3 not charging, 4 full */

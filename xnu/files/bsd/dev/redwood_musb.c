@@ -146,7 +146,7 @@ static const uint8_t dev_desc[18] = {
 	0x09, 0x12, 0x01, 0x00, 0x00, 0x01, 1, 2, 3, 1,
 };
 static const uint8_t cfg_desc[67] = {
-	9, 2, 67, 0, 2, 1, 0, 0x80, 50,
+	9, 2, 67, 0, 2, 1, 0, 0x80, 250,             /* request 500 mA, in USB's 2 mA units */
 	9, 4, 0, 0, 1, 0x02, 0x02, 0x01, 0,             /* interface 0: communications, ACM, AT commands */
 	5, 0x24, 0x00, 0x10, 0x01,                      /* header, CDC 1.10 */
 	5, 0x24, 0x01, 0x00, 0x01,                      /* call management: data interface 1 */
@@ -167,6 +167,15 @@ static uint32_t ep0_left;
 static uint8_t ep0_buf[64];
 static uint8_t pending_addr;
 static bool addr_pending, configured;
+static bool suspended;
+bool redwood_f22_usb_charge_configured(void);
+bool redwood_f22_usb_charge_configured(void) {
+	return os_atomic_load(&configured, acquire) && !os_atomic_load(&suspended, acquire);
+}
+bool redwood_f22_usb_charge_suspended(void);
+bool redwood_f22_usb_charge_suspended(void) {
+	return os_atomic_load(&suspended, acquire);
+}
 static uint8_t line_coding[7] = { 0x00, 0xc2, 0x01, 0x00, 0, 0, 8 };   /* 115200 8N1 */
 static uint16_t line_state;
 static uint32_t setups, resets, said_setups, sent_bytes, sent_packets, out_bytes, zlps;
@@ -280,7 +289,7 @@ ep0_setup(const uint8_t *s)
 			addr_pending = true;
 			break;
 		case 0x09:                              /* SET_CONFIGURATION */
-			configured = value == 1;
+			os_atomic_store(&configured, value == 1, release);
 			if (configured) {
 				eps_configure();
 			}
@@ -517,20 +526,23 @@ usb_poll(void)
 		w16(M_INTRRX, intr_rx);
 	}
 	if (intr_usb & INTR_RESET) {
+		os_atomic_store(&suspended, false, release);
 		resets++;
 		if (resets <= 8) {
 			printf("f22usb: bus reset %u (power %#x, devctl %#x)\n", resets, r8(M_POWER), r8(M_DEVCTL));
 		}
 		w8(M_FADDR, 0);
-		configured = false;
+		os_atomic_store(&configured, false, release);
 		addr_pending = false;
 		ep0_state = EP0_IDLE;
 		eps_configure();
 	}
 	if ((intr_usb & INTR_DISCON) && configured) {
 		printf("f22usb: disconnected\n");
-		configured = false;
+		os_atomic_store(&configured, false, release);
 	}
+	if (intr_usb & INTR_SUSPEND) os_atomic_store(&suspended, true, release);
+	if (intr_usb & INTR_RESUME) os_atomic_store(&suspended, false, release);
 	/* endpoint 0's interrupt, or anything it waits on (its interrupt may be missed between polls) */
 	w8(M_INDEX, 0);
 	if ((intr_tx & 1) || (r16(M_CSR0) & (CSR0_RXPKTRDY | CSR0_SETUPEND | CSR0_SENTSTALL)) ||
