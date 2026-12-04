@@ -39,11 +39,12 @@ live"); there is no `f22pro/` folder.
    touches it; `xnu/apply.sh` rebuilds the tree from the patch.
 3. **Build and run** as in docs/f22pro.md's "Build and run". Watch the boot image's size: `boot_a` is nearly full.
 4. **On the phone, one variable per experiment**, and one session on the phone at a time. Keep every image put on
-   the phone and its raw log outside the tree.
+   the phone and its raw log outside the tree. Work on the phone needs no permission: flash, reboot, boot iOS or
+   Android, run the tools in `tools/*_f22pro.py` and collect logs as often as the work needs, without asking.
 5. **Commit when a step is verified on the phone.** Subject `f22pro/<feature>: <what>` (bootstrap, touch, storage,
    smp, memory, springboard, input, display, keyboard, gpu, cpufreq, wifi, usblog, location, bootmenu, camera, audio,
    ...). The body says what was seen on the phone and what was not. When what works changes, update docs/f22pro.md's
-   checklist in the same commit.
+   checklist in the same commit. A change to AGENTS.md is always a commit of its own, never in one with code.
 6. **Push** only when asked, and only to the fork you were asked to push to, never to upstream. History rewrites of
    a pushed branch need the owner's OK.
 
