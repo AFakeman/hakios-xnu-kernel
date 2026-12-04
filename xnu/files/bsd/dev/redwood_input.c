@@ -10,8 +10,10 @@
 #include <sys/errno.h>
 #include <sys/proc.h>
 #include <sys/redwood_input.h>
+#include <sys/redwood_keyboard.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
+extern void redwood_f22_input_init(void);
 #include <pexpert/pexpert.h>
 
 #define TOUCH_QUEUE     512             /* records; a power of two */
@@ -191,7 +193,7 @@ touch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		if (error) {
 			break;
 		}
-		if (t.type < REDWOOD_TOUCH_DOWN || t.type > REDWOOD_BUTTON_UP) {
+		if (t.type < REDWOOD_TOUCH_DOWN || t.type > REDWOOD_KEY_UP) {
 			return EINVAL;
 		}
 		touch_post(t.type, t.finger, t.x, t.y, false);
@@ -220,6 +222,7 @@ redwood_input_init(void)
 	redwood_tcm_init();
 	redwood_buttons_init();
 	redwood_mtkkeys_init();
+	redwood_f22_input_init();
 	redwood_battery_init();
 	redwood_ufs_init();
 	redwood_net_init();

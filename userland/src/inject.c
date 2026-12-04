@@ -1413,6 +1413,8 @@ extern void IOHIDEventSetIntegerValue(IOHIDEventRef event, uint32_t field, CFInd
 #define FIELD_IS_BUILT_IN               0x4
 #define FIELD_DIGITIZER_DISPLAY_INTEGRATED 0xb0019
 
+static void f22_keyboard_properties(CFMutableDictionaryRef properties);
+
 #define MAX_FINGERS     10
 
 /*
@@ -1565,6 +1567,7 @@ make_service(IOHIDEventSystemClientRef client, const char *product, int page, in
 	if (display) {
 		CFDictionarySetValue(properties, CFSTR("DisplayIntegrated"), kCFBooleanTrue);
 	}
+	if (page == 1 && usage == 6) f22_keyboard_properties(properties);
 	/* the dictionary stays: it is what service_copy_property() answers from */
 	made->properties = properties;
 	for (int attempt = 1; attempt <= 20; attempt++) {
@@ -1671,6 +1674,8 @@ send_button(IOHIDServiceClientRef buttons, const struct redwood_touch *t)
  * the kernel stamped it, when this thread had it, when the event system had the event -- in
  * microseconds of mach_absolute_time, the kernel's own time (tools/latency.py).
  */
+#include "f22_virtual_keyboard.h"
+
 static bool touch_latency;
 static mach_timebase_info_data_t timebase;
 
@@ -1685,7 +1690,7 @@ input_thread(__unused void *arg)
 {
 	static const int types[] = { HID_CLIENT_SIMPLE, HID_CLIENT_RATE_CONTROLLED };
 	IOHIDEventSystemClientRef client = NULL;
-	IOHIDServiceClientRef screen = NULL, buttons = NULL;
+	IOHIDServiceClientRef screen = NULL, buttons = NULL, keyboard = NULL;
 	struct redwood_touch t;
 	unsigned count = 0, waking = 0;         /* waking: the fingers whose touch went into waking the display */
 	int device;
@@ -1721,6 +1726,9 @@ input_thread(__unused void *arg)
 	}
 	if (screen != NULL) {
 		buttons = make_service(client, "Redwood buttons", HID_PAGE_CONSUMER, HID_USAGE_CONSUMER_CONTROL, false);
+		keyboard = make_service(client, "F22 Pro keyboard", 1, 6, false);
+		f22_keyboard_log(keyboard ? "f22keyboard: service opened (Generic Desktop / Keyboard)" :
+		    "f22keyboard: service FAILED to open");
 	}
 	say("redwood: input: touch screen service %p, buttons %p\n", (void *)screen, (void *)buttons);
 	dispatch_semaphore_signal(input_services_made); /* see wait_for_als_arrival() */
@@ -1728,13 +1736,26 @@ input_thread(__unused void *arg)
 		return NULL;
 	}
 
-	while (read(device, &t, sizeof(t)) == (ssize_t)sizeof(t)) {
+	for (;;) {
+		ssize_t got = read(device, &t, sizeof(t));
+		if (got != (ssize_t)sizeof(t)) {
+			if (got < 0 && errno == EINTR) continue;
+			f22_release_keyboard(keyboard);
+			close(device);
+			do {
+				sleep(1);
+				device = open(REDWOOD_TOUCH_DEVICE, O_RDONLY);
+			} while (device < 0);
+			continue;
+		}
 		uint64_t read_at = mach_absolute_time();
 
 		if (count++ < 4) {
 			say("redwood: input: sample type %u finger %u at %u %u\n", t.type, t.finger, t.x, t.y);
 		}
-		if (t.type > REDWOOD_TOUCH_UP) {
+		if (t.type == REDWOOD_KEY_DOWN || t.type == REDWOOD_KEY_UP) {
+			f22_send_keyboard(keyboard, &t);
+		} else if (t.type == REDWOOD_BUTTON_DOWN || t.type == REDWOOD_BUTTON_UP) {
 			if (buttons != NULL) {
 				send_button(buttons, &t);
 			}

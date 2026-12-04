@@ -62,7 +62,7 @@ index a4d25040f38f..aad72993d139 100644
  kern_debug.o_INCFLAGS += -I$(SRCROOT)/osfmk
  
 diff --git a/bsd/conf/files b/bsd/conf/files
-index 44274016a4cf..4ab7ca03b301 100644
+index 44274016a4cf..5103b952f86c 100644
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
 @@ -109,6 +109,50 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
@@ -147,6 +147,20 @@ index 44274016a4cf..4ab7ca03b301 100644
  bsd/kern/kern_event.c			standard
  bsd/kern/kern_control.c			optional networking
  bsd/kern/kern_exec.c			standard
+@@ -594,3 +648,13 @@ bsd/skywalk/packet/packet_kern.c		optional skywalk
+ bsd/skywalk/packet/pbufpool.c			optional skywalk
+ bsd/skywalk/packet/pbufpool_kern.c		optional skywalk
+ bsd/dev/cpu_copy_in_cksum_gen.c			optional skywalk
++
++bsd/dev/redwood_f22.c	standard
++
++bsd/dev/redwood_gsl1691.c	standard
++
++bsd/dev/redwood_f22gpu.c	standard
++
++bsd/dev/redwood_musb.c	standard
++
++bsd/dev/redwood_imx219.c	standard
 diff --git a/bsd/dev/arm/km.c b/bsd/dev/arm/km.c
 index fd7a94b20794..69eaceedd248 100644
 --- a/bsd/dev/arm/km.c
@@ -422,6 +436,42 @@ index 43b1ea6c6303..75d027b3b7a3 100644
  	return 0;
  }
  
+diff --git a/bsd/kern/kern_descrip.c b/bsd/kern/kern_descrip.c
+index 13b08b5b624e..b85b170e5654 100644
+--- a/bsd/kern/kern_descrip.c
++++ b/bsd/kern/kern_descrip.c
+@@ -73,6 +73,7 @@
+  */
+ 
+ #include <sys/param.h>
++#include <pexpert/pexpert.h>
+ #include <sys/systm.h>
+ #include <sys/filedesc.h>
+ #include <sys/kernel.h>
+@@ -3961,6 +3962,11 @@ sys_fcntl_nocancel(proc_t p, struct fcntl_nocancel_args *uap, int32_t *retval)
+ 				goto outdrop;
+ 			}
+ 
++			uint32_t f22_csdebug = 0; uint64_t f22_fnv = 0xcbf29ce484222325ull; uint8_t f22_head[16];
++			if (PE_parse_boot_argn("f22_csdebug", &f22_csdebug, sizeof(f22_csdebug)) && f22_csdebug == 1) {
++				for (size_t i = 0; i < fs.fs_blob_size; i++) f22_fnv = (f22_fnv ^ ((const uint8_t *)kernel_blob_addr)[i]) * 0x100000001b3ull;
++				memcpy(f22_head, (const void *)kernel_blob_addr, sizeof(f22_head));
++			}
+ 			blob = NULL;
+ 			error = ubc_cs_blob_add(vp,
+ 			    proc_platform(p),
+@@ -3972,6 +3978,11 @@ sys_fcntl_nocancel(proc_t p, struct fcntl_nocancel_args *uap, int32_t *retval)
+ 			    NULL,
+ 			    blob_add_flags,
+ 			    &blob);
++			if (f22_csdebug == 1) {
++				printf("f22cs: %s error %d file_start 0x%llx blob_start 0x%llx size 0x%llx fnv 0x%016llx head", vp->v_name ? vp->v_name : "?", error, (unsigned long long)fs.fs_file_start, (unsigned long long)fs.fs_blob_start, (unsigned long long)fs.fs_blob_size, f22_fnv);
++				for (int i = 0; i < 16; i++) printf(" %02x", f22_head[i]);
++				printf("\n");
++			}
+ 
+ 			/* ubc_blob_add() has consumed "kernel_blob_addr" if it is zeroed */
+ 			if (error) {
 diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index 1d71c66629fb..f8d59ec2ef22 100644
 --- a/bsd/kern/kern_exec.c
@@ -1887,7 +1937,7 @@ index 5219fb0d9ed6..b2f000b00225 100644
  //	Now check if we are trying to root on a memory device
  //
 diff --git a/iokit/conf/files b/iokit/conf/files
-index 5fb0a52062e0..274ed3282878 100644
+index 5fb0a52062e0..8d682556cbfe 100644
 --- a/iokit/conf/files
 +++ b/iokit/conf/files
 @@ -79,6 +79,17 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
@@ -1908,6 +1958,12 @@ index 5fb0a52062e0..274ed3282878 100644
  iokit/Kernel/IOPlatformIO.cpp				optional iokitcpp
  
  iokit/Kernel/IOCPU.cpp					optional iokitcpp
+@@ -148,3 +159,5 @@ iokit/Kernel/IOWorkloadConfig.cpp			optional iokitcpp
+ 
+ # Skywalk
+ iokit/bsddev/skywalk/IOSkywalkSupport.cpp		optional iokitcpp skywalk
++
++iokit/Kernel/RedwoodF22GPU.cpp				optional iokitcpp
 diff --git a/libkern/conf/files b/libkern/conf/files
 index ece14c7d41d3..4a903f73a9ef 100644
 --- a/libkern/conf/files

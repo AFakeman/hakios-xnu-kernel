@@ -606,10 +606,62 @@ static LCK_MTX_DECLARE(mali_job_lock, &mali_lock_group);
 static int mali_wait_event;
 static LCK_MTX_DECLARE(mali_wait_lock, &mali_lock_group);
 
+static uint32_t mali_irq_on;            /* boot-arg mali_irq=1 (F22 Pro) */
+static volatile uint32_t mali_irq_count;
+static int mali_irq_event;
+/* kern/sched_prim.h's, declared here: this file declares its own thread_block */
+extern wait_result_t assert_wait_deadline(event_t event, wait_interrupt_t interruptible, uint64_t deadline);
+extern kern_return_t clear_wait(thread_t thread, wait_result_t result);
+extern kern_return_t thread_wakeup_prim(event_t event, boolean_t one_thread, wait_result_t result);
+extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
+
+/* The job interrupt: masked here (RAWSTAT stays for the waiter to read and clear), the waiter woken. */
+static void
+mali_job_irq(__unused void *context, __unused uint32_t intid)
+{
+	wr(mali, JOB_INT_MASK, 0);
+	mali_irq_count++;
+	thread_wakeup_prim((event_t)&mali_irq_event, FALSE, THREAD_AWAKENED);
+}
+
+static void
+mali_irq_setup(void)
+{
+	vm_offset_t sysirq = ml_io_map(0xc53a000, 0x1000);
+	kern_return_t kr;
+
+	wr(mali, JOB_INT_MASK, 0);
+	wr(sysirq, 0x670, rd(sysirq, 0x670) | (1u << 20));     /* SPI 0x114 is active low */
+	kr = gic_v3_spi_attach(32 + 0x114, false, mali_job_irq, NULL);
+	printf("mali: job interrupt (INTID %u) attach %d, sysirq %#x\n", 32 + 0x114, kr, rd(sysirq, 0x670));
+	if (kr != KERN_SUCCESS) {
+		mali_irq_on = 0;
+	}
+}
+
 static bool
 wait_job(uint32_t at, uint32_t mask, uint32_t want, uint32_t ms)
 {
 	uint64_t deadline;
+
+	if (mali_irq_on && at == JOB_INT_RAWSTAT) {
+		clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
+		for (;;) {
+			if ((rd(mali, at) & mask) == want) {
+				return true;
+			}
+			if (mach_absolute_time() >= deadline) {
+				return false;
+			}
+			assert_wait_deadline((event_t)&mali_irq_event, THREAD_UNINT, deadline);
+			wr(mali, JOB_INT_MASK, mask);           /* unmasked: fires at once if the job is already done */
+			if ((rd(mali, at) & mask) == want) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+				return true;
+			}
+			thread_block(NULL);
+		}
+	}
 
 	for (int i = 0; i < 20; i++) {
 		if ((rd(mali, at) & mask) == want) {
@@ -1095,10 +1147,15 @@ mali_thread(__unused void *parameter, __unused wait_result_t result)
 	mali_up();
 	printf("mali: came up to step %u of 6\n", reached);
 	if (reached >= 6) {
+		(void)PE_parse_boot_argn("mali_irq", &mali_irq_on, sizeof(mali_irq_on));
+		if (mali_irq_on) {
+			mali_irq_setup();
+		}
 		RedwoodMaliStart();             /* programs can have it now (iokit/Kernel/RedwoodMali.cpp) */
 	}
 	for (;;) {
 		delay(60 * 1000 * 1000);
+		printf("mali: job interrupts %u\n", mali_irq_count);
 		printf("mali: step %u of 6; user space says %u%s; %u clients, %u buffers, %u job chains (%u failed), %u pictures shown\n",
 		    reached, user_said, user_said == 1 ? " -- a program ran a job on the GPU" : "", gMaliClients, gMaliBuffers,
 		    gMaliSubmits, gMaliFailed, gMaliShown);

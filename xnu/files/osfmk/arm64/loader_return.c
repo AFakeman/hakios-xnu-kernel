@@ -57,6 +57,9 @@ extern void redwood_haptic_quiesce(void);
 extern void redwood_torch_quiesce(void);
 extern void redwood_camera_quiesce(void);
 extern void redwood_mic_quiesce(void);
+extern void redwood_f22_touch_quiesce(void);
+extern void redwood_f22_usb_quiesce(void);
+extern void redwood_f22_display_restore(void);
 extern void redwood_ufs_quiesce(void);
 extern void redwood_var_save_on_return(void);   /* bsd/dev/redwood_ufs.c: the data volume into the flash */
 void loader_checkpoint(uint64_t n);
@@ -139,9 +142,14 @@ loader_log_line(const char *line)
 	__builtin_arm_wsr64("DAIF", daif);
 }
 
+void (*volatile loader_log_tap)(char c);     /* F22 Pro: f22_usb=N, the log over USB */
+
 static void
 loader_log_put_locked(char c)
 {
+	if (loader_log_tap) {
+		loader_log_tap(c);
+	}
 	if (loader_log_linear || loader_log_len < LOADER_LOG_HEAD) {
 		if (loader_log_len < LOADER_LOG_SIZE) {
 			loader_log[loader_log_len++] = c;
@@ -384,6 +392,9 @@ loader_return(void)
 	redwood_torch_quiesce();        /* the flashlight off, if it was lit */
 	redwood_camera_quiesce();       /* the camera powered down, if it was powered up */
 	redwood_mic_quiesce();          /* (what the microphones' path did, said again: it happens in the log's middle) */
+	redwood_f22_usb_quiesce();       /* F22 Pro: off the USB bus, the log no longer copied */
+	redwood_f22_touch_quiesce();     /* F22 Pro: touch I2C pins back to the controller, bus released */
+	redwood_f22_display_restore();   /* F22 Pro: backlight PWM back as iOS found it */
 	/*
 	 * A panic's text is first collected in the panic buffer and only later
 	 * flushed to the console; if the console itself is what failed, that

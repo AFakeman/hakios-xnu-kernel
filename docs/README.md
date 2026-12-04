@@ -13,6 +13,10 @@ by run, and is where the guide's facts were found. Journals marked (ru) are in R
 | [camera-mtk-porting.md](camera-mtk-porting.md) | The camera: the skeleton driver and its table of operations |
 | [../xnu/README.md](../xnu/README.md) | Building the kernel (ru) |
 
+## The QIN F22 Pro (MT6768)
+
+[f22pro.md](f22pro.md): its hardware, what works, where its files are, the build and run, its boot arguments.
+
 ## The Infinix Hot 20 (X6826B, MT6768): journals
 
 The journals name scripts under `runkit/` (`mk.sh`, `mkimg.sh`, `bt-run.sh`, `wifi-run.sh`, `cam-run.sh`, `rc.jobs.*`). That is the author's

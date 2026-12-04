@@ -14,6 +14,15 @@
  * mode, plain block reads (CMD17, or CMD18 then CMD12). Registers as Linux's
  * drivers/mmc/host/mtk-sd.c has them.
  *
+ * F22 Pro adapter (HakiOS overlay; this phone has no "xnusys" partition). On darwin-board=f22pro
+ * the image lives in an audited unallocated span of the Android "super" partition. Fail closed:
+ * the GPT's "super" entry must start at block 1900544 and span 16777216 blocks, and the first
+ * MiB of super (both LP metadata slots' headers and geometry) must still hash, FNV-1a 64, to the
+ * value recorded when the span was audited (0x9f761196672270d5). The span starts 0x120000000
+ * bytes into super, past every allocated extent of both LP slots, and is at most 2684354560
+ * bytes long (2.5 GiB, ending 7.5 GB into super's 8 GiB). An OTA that reallocates super changes the metadata, and the root is then refused.
+ * kern.redwood.f22.emmc (f22_emmc=1) runs the same checks read-only and reports them.
+ *
  * Read only, by construction: the strategy routine refuses writes and opening for writing is
  * refused. One request at a time, under a mutex, in pieces of EMMC_MAX_BLOCKS.
  */
@@ -24,6 +33,7 @@
 #include <mach/mach_types.h>
 #include <miscfs/devfs/devfs.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/device_tree.h>
 #include <sys/buf.h>
 #include <sys/conf.h>
 #include <sys/disk.h>
@@ -207,10 +217,218 @@ read_retrying(uint64_t lba, uint32_t blocks, uint32_t *dst)
 	return read_blocks(lba, blocks, dst);
 }
 
-/* ---- the partition ---- */
+/* ---- the F22 Pro span ---- */
+
+#define F22_SUPER_LBA      1900544ull
+#define F22_SUPER_BLOCKS   16777216ull
+#define F22_META_FNV       0x9f761196672270d5ull
+#define F22_SPAN_LBA       (F22_SUPER_LBA + 0x120000000ull / 512)
+#define F22_SPAN_BLOCKS    (2684354560ull / 512)   /* 2.5 GiB (was 2476736512: locationd needed 10 MB more) */
+
+static bool
+f22_board(void)
+{
+	DTEntry chosen;
+	const void *board;
+	unsigned length;
+
+	return SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
+	       SecureDTGetProperty(chosen, "darwin-board", &board, &length) == kSuccess &&
+	       length == sizeof("f22pro") && memcmp(board, "f22pro", sizeof("f22pro")) == 0;
+}
+
+static uint64_t
+fnv1a(uint64_t h, const uint8_t *p, size_t n)
+{
+	for (size_t i = 0; i < n; i++) {
+		h = (h ^ p[i]) * 0x100000001b3ull;
+	}
+	return h;
+}
+
+/* FNV-1a 64 of blocks [lba, lba+blocks), read in EMMC_MAX_BLOCKS pieces into buf. */
+static bool
+hash_blocks(uint64_t lba, uint32_t blocks, uint32_t *buf, uint64_t *out)
+{
+	uint64_t h = 0xcbf29ce484222325ull;
+
+	for (uint32_t at = 0; at < blocks;) {
+		uint32_t n = blocks - at < EMMC_MAX_BLOCKS ? blocks - at : EMMC_MAX_BLOCKS;
+
+		if (!read_retrying(lba + at, n, buf)) {
+			return false;
+		}
+		h = fnv1a(h, (const uint8_t *)buf, n * 512);
+		at += n;
+	}
+	*out = h;
+	return true;
+}
 
 static uint32_t sector[128] __attribute__((aligned(16)));
 static uint32_t entries[128 * 128 / 4] __attribute__((aligned(16)));
+
+/* Stage bits: 1 GPT, 2 super entry matches, 4 metadata hash matches, 8 span readable,
+ * 16 APFS container at the span's start. Values: super entry, both hashes, timing. */
+struct f22_check { uint32_t stages; uint64_t super_first, super_blocks, meta_hash, span_hash, span_nx_blocks, ns; };
+
+static void
+f22_check_span(struct f22_check *c)
+{
+	const uint8_t *s = (const uint8_t *)sector;
+	uint64_t entries_lba, t0 = mach_absolute_time();
+	uint32_t count, size, *buf;
+
+	bzero(c, sizeof(*c));
+	if (!read_retrying(1, 1, sector) || memcmp(s, "EFI PART", 8) != 0) {
+		return;
+	}
+	c->stages |= 1;
+	memcpy(&entries_lba, s + 72, 8);
+	memcpy(&count, s + 80, 4);
+	memcpy(&size, s + 84, 4);
+	if (count > 128 || size != 128 || !read_retrying(entries_lba, count * size / 512, entries)) {
+		return;
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		const uint8_t *e = (const uint8_t *)entries + i * size;
+		static const char name[] = "super";
+		size_t k;
+		uint64_t first, last;
+
+		for (k = 0; name[k] && e[56 + 2 * k] == (uint8_t)name[k] && e[57 + 2 * k] == 0; k++) {
+		}
+		if (name[k] != 0 || e[56 + 2 * k] != 0 || e[57 + 2 * k] != 0) {
+			continue;
+		}
+		memcpy(&first, e + 32, 8);
+		memcpy(&last, e + 40, 8);
+		c->super_first = first;
+		c->super_blocks = last >= first ? last - first + 1 : 0;
+		break;
+	}
+	if (c->super_first != F22_SUPER_LBA || c->super_blocks != F22_SUPER_BLOCKS) {
+		return;
+	}
+	c->stages |= 2;
+	buf = kalloc_data(EMMC_MAX_BLOCKS * 512, Z_WAITOK);
+	if (buf == NULL) {
+		return;
+	}
+	if (hash_blocks(F22_SUPER_LBA, 2048, buf, &c->meta_hash) && c->meta_hash == F22_META_FNV) {
+		c->stages |= 4;
+		if (hash_blocks(F22_SPAN_LBA, 2048, buf, &c->span_hash)) {
+			c->stages |= 8;
+			if (read_retrying(F22_SPAN_LBA, 1, sector) && sector[8] == 0x4253584eu) {
+				uint32_t bs = sector[9];
+				uint64_t n;
+
+				memcpy(&n, s + 40, 8);
+				if (bs >= 512 && bs <= 65536 && n && n * bs <= F22_SPAN_BLOCKS * 512) {
+					c->stages |= 16;
+					c->span_nx_blocks = n * bs / 512;
+				}
+			}
+		}
+	}
+	kfree_data(buf, EMMC_MAX_BLOCKS * 512);
+	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &c->ns);
+}
+
+int redwood_f22_emmc_probe(uint32_t out[16]);
+int
+redwood_f22_emmc_probe(uint32_t out[16])
+{
+	struct f22_check c;
+	uint32_t on = 0;
+
+	if (!PE_parse_boot_argn("f22_emmc", &on, sizeof(on)) || on != 1 || !f22_board()) {
+		return ENXIO;
+	}
+	lck_mtx_lock(&emmc_lock);
+	if (!msdc) {
+		msdc = ml_io_map(MSDC0_PHYS, 0x1000);
+	}
+	emmc_failed = NULL;
+	f22_check_span(&c);
+	lck_mtx_unlock(&emmc_lock);
+	bzero(out, 16 * sizeof(*out));
+	out[0] = 1;
+	out[1] = c.stages;
+	out[2] = (uint32_t)c.super_first;
+	out[3] = (uint32_t)c.super_blocks;
+	out[4] = (uint32_t)(c.meta_hash >> 32);
+	out[5] = (uint32_t)c.meta_hash;
+	out[6] = (uint32_t)(c.span_hash >> 32);
+	out[7] = (uint32_t)c.span_hash;
+	out[8] = (uint32_t)c.span_nx_blocks;
+	out[9] = (uint32_t)(c.ns / 1000000);
+	out[10] = (uint32_t)emmc_errors;
+	out[11] = emmc_failed_status;
+	out[12] = (uint32_t)emmc_reads;
+	return 0;
+}
+
+/* Native read check of the whole span: FNV-1a 64 of [start_mib, start_mib + mibs) MiB of the span,
+ * read through read_retrying() as the block device does. Needs f22_emmchash=1; at most 64 MiB a call.
+ * out: 1, error flag, hash high, hash low, ms, retries so far, failure status. */
+int redwood_f22_emmc_hash(uint32_t start_mib, uint32_t mibs, uint32_t out[8]);
+int
+redwood_f22_emmc_hash(uint32_t start_mib, uint32_t mibs, uint32_t out[8])
+{
+	uint32_t on = 0, *buf;
+	uint64_t h = 0, ns, t0 = mach_absolute_time();
+	bool ok;
+
+	if (!PE_parse_boot_argn("f22_emmchash", &on, sizeof(on)) || on != 1 || !f22_board()) {
+		return ENXIO;
+	}
+	if (mibs == 0 || mibs > 64 || (uint64_t)start_mib + mibs > F22_SPAN_BLOCKS / 2048) {
+		return EINVAL;
+	}
+	buf = kalloc_data(EMMC_MAX_BLOCKS * 512, Z_WAITOK);
+	if (buf == NULL) {
+		return ENOMEM;
+	}
+	lck_mtx_lock(&emmc_lock);
+	if (!msdc) {
+		msdc = ml_io_map(MSDC0_PHYS, 0x1000);
+	}
+	emmc_failed = NULL;
+	ok = hash_blocks(F22_SPAN_LBA + (uint64_t)start_mib * 2048, mibs * 2048, buf, &h);
+	lck_mtx_unlock(&emmc_lock);
+	kfree_data(buf, EMMC_MAX_BLOCKS * 512);
+	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+	bzero(out, 8 * sizeof(*out));
+	out[0] = 1;
+	out[1] = ok ? 0 : 1;
+	out[2] = (uint32_t)(h >> 32);
+	out[3] = (uint32_t)h;
+	out[4] = (uint32_t)(ns / 1000000);
+	out[5] = (uint32_t)emmc_errors;
+	out[6] = emmc_failed_status;
+	return 0;
+}
+
+static bool
+f22_region(void)
+{
+	struct f22_check c;
+
+	f22_check_span(&c);
+	printf("emmc: f22 span checks %#x, super %llu+%llu, metadata %#llx\n", c.stages, c.super_first, c.super_blocks,
+	    c.meta_hash);
+	if ((c.stages & 31) != 31) {
+		printf("emmc: f22 span refused (GPT, LP metadata or APFS check failed)\n");
+		return false;
+	}
+	emmc_lba = F22_SPAN_LBA;
+	emmc_blocks = c.span_nx_blocks;
+	printf("emmc: f22 span at block %llu, %llu MB APFS container\n", emmc_lba, (emmc_blocks * 512) >> 20);
+	return true;
+}
+
+/* ---- the partition ---- */
 
 static bool
 find_partition(void)
@@ -219,6 +437,9 @@ find_partition(void)
 	uint64_t entries_lba, at;
 	uint32_t count, size;
 
+	if (f22_board()) {
+		return f22_region();
+	}
 	if (!read_retrying(1, 1, sector) || memcmp(s, "EFI PART", 8) != 0) {
 		printf("emmc: no GPT (%s)\n", emmc_failed ? emmc_failed : "no signature");
 		return false;

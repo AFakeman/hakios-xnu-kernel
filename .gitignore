@@ -45,6 +45,8 @@ __pycache__/
 
 /userland/*
 !/userland/build.sh
+!/userland/build_f22pro.sh
+!/userland/build_f22ui.sh
 !/userland/*.py
 !/userland/rc.*
 !/userland/com.redwood.*.plist
@@ -93,12 +95,20 @@ __pycache__/
 /mtkloader/camrx.h
 /xnu/files/bsd/dev/redwood_mtkcam_jn1.h
 /xnu/files/bsd/dev/redwood_mtkcam_rx.h
+# the F22 Pro's: tools/mktouchfw_f22pro.py and tools/camtable_f22pro.py make them from the phone's own Android
+/xnu/files/bsd/dev/redwood_gsl1691_fw.h
+/xnu/files/bsd/dev/redwood_imx219_rx.h
+/xnu/files/bsd/dev/redwood_imx219_mode.h
 /mtkloader/*.bin
 /mtkloader/*.bin.gz
 /mtkloader/*.gz
 /mtkloader/*.o
 /mtkloader/*.elf
 /mtkloader/*.img
+/mtkloader/*.map
+/mtkloader/test_f22fdt
+/mtkloader/f22iphone_values.h
+/mtkloader/*.dSYM/
 
 # Nothing of Apple's and nothing of a vendor's, wherever it would land (the rules of the oosexgang
 # organisation, LEGAL.md there): no picture of iOS (screenshots, photographs of the screen), no
@@ -131,3 +141,5 @@ fw-*/
 # and blend/vertex layouts, as numbers -- tools/rwm-recipes.py, src/redwoodmetal.m)
 !/userland/share/rwm-recipes.txt
 /userland/src/camera_trace_local.h
+# kept-aside variants of userland sources (a camera trace build), not part of the work
+/userland/src/*.trace

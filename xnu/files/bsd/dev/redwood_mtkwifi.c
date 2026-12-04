@@ -707,6 +707,22 @@ wf_rx_beacon(const uint8_t *frame, uint32_t length, int rssi, unsigned channel)
 }
 
 static void wf_rx_mgmt(const uint8_t *frame, uint32_t length);
+extern bool redwood_f22_board(void);    /* redwood_f22.c: the F22 Pro's changes below are its alone */
+static bool wf_droptest(void);          /* f22: drop test */
+static uint32_t wfd_on = ~0u;           /* f22: wfdiag -- f22_wfdiag=1 (~0u: not read yet) */
+static uint32_t wfd_rx_ms, wfd_poll_ms, wfd_txfail_ms, wfd_busy, wfd_said;
+
+static bool
+wfd(void)
+{
+	if (wfd_on == ~0u) {
+		wfd_on = 0;
+		if (redwood_f22_board()) {
+			(void)PE_parse_boot_argn("f22_wfdiag", &wfd_on, sizeof(wfd_on));
+		}
+	}
+	return wfd_on != 0 && wfd_said < 200;
+}
 static void wf_rx_ethernet(const uint8_t *frame, uint32_t length, bool protected);
 
 /*
@@ -742,6 +758,9 @@ wf_rx_frame(const uint8_t *f, uint32_t got)
 	}
 	frame = f + at;
 	length = count - at;
+	if (wf_droptest()) {                    /* f22: drop test (f22_droptest=N); this frame's buffer may be reused */
+		return;
+	}
 	/*
 	 * Data only from the access point joined (its WTBL entry, which the hardware found by the transmitter's address),
 	 * whole (no FCS, ICV, cipher or length error: RX_STATUS_FLAG_*) -- and once the keys are in, only what came
@@ -807,10 +826,14 @@ wf_rx_frame(const uint8_t *f, uint32_t got)
  * Everything the rings hold, once: frames on RX 0 to wf_rx_frame, events on RX 1 -- the one with ID `eid` (and,
  * unless 0, sequence `seq`) copied into `body` and its length returned; any other said and dropped. -1: not yet.
  */
+static bool wf_pumping;                 /* f22: txpump -- wf_pump is under way (not to be entered again) */
+
 static int
 wf_pump(uint8_t eid, uint8_t seq, uint8_t *body, uint32_t room)
 {
 	int got, found = -1;
+
+	wf_pumping = true;
 
 	while ((got = wf_rx(WF_RX_DATA, wf_frame_buf, sizeof(wf_frame_buf), 0)) >= 0) {
 		wf_rx_frame(wf_frame_buf, (uint32_t)got);
@@ -850,6 +873,7 @@ wf_pump(uint8_t eid, uint8_t seq, uint8_t *body, uint32_t room)
 			m->full = true;
 		}
 	}
+	wf_pumping = false;
 	return found;
 }
 
@@ -1148,8 +1172,12 @@ wf_tx_msdu(const uint8_t *frame, uint32_t length, bool management, bool to_mcu, 
 		if (wf_rd(hw + 0xc) == next) {
 			return true;
 		}
+		if (i % 50 == 49 && !wf_pumping && redwood_f22_board()) {
+			(void)wf_pump(0xff, 0xff, NULL, 0);     /* f22: txpump -- the rings, every millisecond of the wait */
+		}
 		delay(20);
 	}
+	wfd_txfail_ms = wf_ms();                /* f22: wfdiag */
 	return false;
 }
 
@@ -1184,7 +1212,7 @@ wf_tx_ethernet(const uint8_t *frame, uint32_t length)
 	if (eapol && !wf_net.keyed) {
 		return wf_tx_command_frame(frame, length, false, WF_WTBL_AP, 0);       /* (as nicTxCmd's security frames) */
 	}
-	return wf_tx_msdu(frame, length, false, eapol, WF_WTBL_AP, wf_net.keyed);
+	return wf_tx_msdu(frame, length, false, eapol && !redwood_f22_board(), WF_WTBL_AP, wf_net.keyed);     /* f22: EAPOL as data too */
 }
 
 static void wf_eapol(const uint8_t *message, uint32_t length);
@@ -1193,6 +1221,7 @@ static void
 wf_rx_ethernet(const uint8_t *frame, uint32_t length, bool protected)
 {
 	wf_rx_ethernets++;
+	wfd_rx_ms = wf_ms();                    /* f22: wfdiag */
 	if (length < 14 || length > REDWOOD_NET_FRAME_MAX || !wf_net.joined || (wf_net.keyed && !protected)) {
 		if (wf_net.keyed && !protected && length >= 14) {
 			wf_st.clear++;
@@ -1232,6 +1261,39 @@ wf_rx_ethernet(const uint8_t *frame, uint32_t length, bool protected)
 
 static unsigned wf_mgmt_heard;
 
+static bool wf_stale;                   /* f22: the access point left us; its record still in the firmware */
+static uint32_t wf_droptest_at;         /* f22: drop test -- the ms to leave at (0: none, ~0u: done) */
+
+static bool
+wf_droptest(void)
+{
+	static bool armed;
+	uint32_t seconds = 0;
+
+	if (!armed) {
+		armed = true;
+		if (PE_parse_boot_argn("f22_droptest", &seconds, sizeof(seconds)) && seconds != 0 && redwood_f22_board()) {
+			wf_droptest_at = seconds * 1000;
+		}
+	}
+	if (wf_droptest_at == 0 || wf_droptest_at == ~0u || !wf_net.keyed || wf_ms() < wf_droptest_at) {
+		return false;
+	}
+	wf_droptest_at = ~0u;
+	{
+		const uint8_t reason[2] = { 3, 0 };
+
+		(void)wf_tx_mgmt(12, reason, sizeof(reason));
+	}
+	redwood_host_keep_add("connsys: step 17 [%u ms]: drop test: we left the access point; as if it had dropped us",
+	    wf_ms());
+	wf_net.joined = wf_net.linked = wf_net.keyed = false;
+	wf_stale = true;
+	redwood_net_link_state(false);
+	redwood_sta_lost(ECONNRESET);
+	return true;
+}
+
 static void
 wf_rx_mgmt(const uint8_t *frame, uint32_t length)
 {
@@ -1241,10 +1303,18 @@ wf_rx_mgmt(const uint8_t *frame, uint32_t length)
 		return;
 	}
 	wf_mgmt_heard++;
+	wfd_rx_ms = wf_ms();                    /* f22: wfdiag */
 	if ((subtype == 12 || subtype == 10) && wf_net.joined) {       /* deauthentication, disassociation */
 		redwood_host_keep_add("connsys: step 17 [%u ms]: the access point %s us (reason %u)", wf_ms(), subtype == 12 ?
 		    "deauthenticated" : "disassociated", length >= 26 ? frame[24] | frame[25] << 8 : 0);
+		if (wfd()) {
+			wfd_said++;
+			redwood_host_keep_add("wfdiag [%u ms]: dropped: the last frame from the access point before it %u ms ago, the last "
+			    "poll %u ms ago, the last frame the DMA did not take %u ms ago", wf_ms(), wf_ms() - wfd_rx_ms,
+			    wf_ms() - wfd_poll_ms, wfd_txfail_ms != 0 ? wf_ms() - wfd_txfail_ms : 0);
+		}
 		wf_net.joined = wf_net.linked = wf_net.keyed = false;
+		wf_stale = redwood_f22_board(); /* f22: stale record, removed before the next join (wf_leave) */
 		redwood_net_link_state(false);
 		redwood_sta_lost(ECONNRESET);
 		return;
@@ -1667,8 +1737,16 @@ wf_leave(void)
 	const uint8_t remove[4] = { 0, 0, 0, 0 };
 
 	if (!wf_net.joined) {
+		if (wf_stale) {
+			wf_stale = false;
+			redwood_host_keep_add("connsys: step 17 [%u ms]: the old station record removed", wf_ms());
+			(void)wf_cmd(CMD_ID_REMOVE_STA_RECORD, true, remove, sizeof(remove));
+			wf_bss_info(false);
+			(void)wf_bss_active(false);
+		}
 		return;
 	}
+	wf_stale = false;
 	(void)wf_tx_mgmt(12, reason, sizeof(reason));
 	wf_net.joined = wf_net.linked = wf_net.keyed = false;
 	redwood_net_link_state(false);
@@ -1712,7 +1790,16 @@ wf_op_scan(__unused const struct redwood_sta_scan *what)
 		return ENETDOWN;
 	}
 	wf_phase = REDWOOD_STA_SCANNING;
-	done = wf_scan();
+	{
+		const uint32_t began = wf_ms();         /* f22: wfdiag */
+
+		done = wf_scan();
+		if (wfd() && wf_ms() - began > 500) {
+			wfd_said++;
+			redwood_host_keep_add("wfdiag [%u ms]: a scan held the lock %u ms%s; the last frame from the access point %u ms "
+			    "ago", wf_ms(), wf_ms() - began, wf_net.joined ? " while joined" : "", wf_ms() - wfd_rx_ms);
+		}
+	}
 	wf_phase = REDWOOD_STA_IDLE;
 	lck_mtx_unlock(&wf_lock);
 	return done ? 0 : EIO;
@@ -1826,9 +1913,21 @@ wf_link_poll(void)
 {
 	unsigned before;
 
-	if (!wf_up || !lck_mtx_try_lock(&wf_lock)) {
+	if (!wf_up) {
 		return 0;
 	}
+	if (!lck_mtx_try_lock(&wf_lock)) {
+		wfd_busy++;                     /* f22: wfdiag */
+		return 0;
+	}
+	if (wfd() && wfd_poll_ms != 0 && wf_ms() - wfd_poll_ms > 1000) {
+		wfd_said++;
+		redwood_host_keep_add("wfdiag [%u ms]: en0's poll came %u ms after the last (the lock found taken %u times); the "
+		    "last frame from the access point %u ms ago%s", wf_ms(), wf_ms() - wfd_poll_ms, wfd_busy, wf_ms() - wfd_rx_ms,
+		    wf_net.joined ? "" : " (not joined)");
+	}
+	wfd_busy = 0;
+	wfd_poll_ms = wf_ms();
 	before = wf_frames;
 	(void)wf_pump(0xff, 0xff, NULL, 0);     /* (no event is 0xff: all of them to the mailbox) */
 	{

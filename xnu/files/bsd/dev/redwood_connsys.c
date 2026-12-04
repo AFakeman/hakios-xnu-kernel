@@ -379,7 +379,21 @@ connsys_file(const char *name, uint32_t *size)
 
 	snprintf(path, sizeof(path), "/fw/connsys/%s", name);
 	if (vnode_lookup(path, 0, &vnode, context) != 0) {
-		return NULL;
+		/* f22: fw/ of the small image (the F22 Pro's root has no /fw/connsys) */
+		extern const uint8_t *redwood_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
+		extern bool redwood_f22_board(void);
+		uint64_t length = 0;
+		const uint8_t *image = redwood_f22_board() ? redwood_image_file("fw", name, &length, NULL) : NULL;
+
+		if (image == NULL || length < 48 || length > CONNSYS_EMI_SIZE) {
+			return NULL;
+		}
+		data = kalloc_data((vm_size_t)length, Z_WAITOK);
+		if (data != NULL) {
+			memcpy(data, image, (size_t)length);
+			*size = (uint32_t)length;
+		}
+		return data;
 	}
 	VATTR_INIT(&attributes);
 	VATTR_WANTED(&attributes, va_data_size);

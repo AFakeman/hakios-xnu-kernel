@@ -18,8 +18,21 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/device_tree.h>
 #include <sys/redwood_input.h>
 #include <sys/systm.h>
+/* The F22 Pro (darwin-board f22pro): the same MT6768, its own voltage bin and boot loader */
+static bool
+f22_board(void)
+{
+	DTEntry chosen;
+	const void *board;
+	unsigned length;
+
+	return SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
+	       SecureDTGetProperty(chosen, "darwin-board", &board, &length) == kSuccess &&
+	       length == sizeof("f22pro") && memcmp(board, "f22pro", sizeof("f22pro")) == 0;
+}
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
@@ -171,8 +184,8 @@ cluster_raise(vm_offset_t apmixed, const char *name, uint32_t con1_at, uint32_t 
 	if (step == 0) {
 		return true;
 	}
-	/* what the boot loader leaves: 1175 MHz from a VCO of 2350 halved, 0.8 V */
-	if ((con1 >> 24 & 7) != 1 || pll_mhz(con1) < 1150 || pll_mhz(con1) > 1200 || vproc < 44 || vproc > 52) {
+	/* what the boot loader leaves: 1175 MHz from a VCO of 2350 halved, 0.8 V (the F22 Pro's LK: 1086 MHz) */
+	if ((con1 >> 24 & 7) != 1 || pll_mhz(con1) < (f22_board() ? 1050 : 1150) || pll_mhz(con1) > 1200 || vproc < 44 || vproc > 52) {
 		redwood_keep("cpufreq: %s is not as the boot loader leaves it; left as it is", name);
 		return false;
 	}
@@ -297,6 +310,18 @@ cpufreq_set(uint32_t how)
 {
 	vm_offset_t apmixed = ml_io_map(APMIXED_PHYS, 0x1000);
 
+	if (how >= 4) {         /* F22 Pro (MT6768, its own bin): 2000 MHz step 81 + 2, 1800 MHz step 75 + 2 */
+		if (!f22_board()) {    /* its voltages are its own chip's: never on another phone */
+			redwood_keep("cpufreq: mtk_cpufreq=%u is the F22 Pro's (darwin-board f22pro); left as it is", how);
+			return;
+		}
+		if (cluster_raise(apmixed, "A75s", ARMPLL_L_CON1, MT6358_VPROC11_ELR0, MT6358_VPROC11_DBG0, MT6358_VSRAM_CON0,
+		    MT6358_VSRAM11_DBG0, MT6358_VSRAM11_TRACK, 2000, 0, 83)) {
+			(void)cluster_raise(apmixed, "A55s", ARMPLL_LL_CON1, MT6358_VPROC12_ELR0, MT6358_VPROC12_DBG0,
+			    MT6358_VSRAM_CON1, MT6358_VSRAM12_DBG0, MT6358_VSRAM12_TRACK, 1800, 1, 77);
+		}
+		return;
+	}
 	/* the A75s first: the window server and SpringBoard run there (core_order) */
 	if (cluster_raise(apmixed, "A75s", ARMPLL_L_CON1, MT6358_VPROC11_ELR0, MT6358_VPROC11_DBG0, MT6358_VSRAM_CON0,
 	    MT6358_VSRAM11_DBG0, MT6358_VSRAM11_TRACK, 2000, 0, how >= 2 ? 94 + 2 : 0)) {
@@ -368,6 +393,20 @@ keys_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 }
 
+static void
+clocks_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	uint32_t how = 0;
+
+	pwrap = ml_io_map(PWRAP_PHYS, 0x1000);
+	if (PE_parse_boot_argn("mtk_cpufreq", &how, sizeof(how)) && how != 0) {
+		cpufreq_set(how);
+	}
+	if (PE_parse_boot_argn("mali_mhz", &how, sizeof(how)) && how != 0) {
+		gpu_raise(how);
+	}
+}
+
 void
 redwood_mtkkeys_init(void)
 {
@@ -375,6 +414,14 @@ redwood_mtkkeys_init(void)
 	thread_t thread;
 
 	if (!PE_parse_boot_argn("buttons", &which, sizeof(which)) || which != 2) {
+		uint32_t cpu = 0, gpu = 0;
+		/* F22 Pro: the clocks alone, without the keypad (redwood_f22.c reads its own) */
+		if (f22_board() && ((PE_parse_boot_argn("mtk_cpufreq", &cpu, sizeof(cpu)) && cpu != 0) ||
+		    (PE_parse_boot_argn("mali_mhz", &gpu, sizeof(gpu)) && gpu != 0))) {
+			if (kernel_thread_start(clocks_thread, NULL, &thread) == KERN_SUCCESS) {
+				thread_deallocate(thread);
+			}
+		}
 		return;
 	}
 	if (kernel_thread_start(keys_thread, NULL, &thread) == KERN_SUCCESS) {

@@ -17,6 +17,7 @@
  * another network -- as iOS itself rejoins the networks it knows. If that other network cannot
  * be joined (a wrong passphrase), the standing one is joined again.
  */
+#include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
 #include <kern/sched_prim.h>
@@ -48,6 +49,9 @@ static struct redwood_sta_scan asked_scan_what;
 static struct redwood_sta_join asked_join_what;
 static struct redwood_sta_join standing;        /* the network joined whenever the radio comes on (ssid_length 0: none) */
 static struct redwood_sta_join fallback;        /* ... as it was before a join that has not come through yet */
+extern bool redwood_f22_board(void);    /* redwood_f22.c */
+static bool sta_rejoining;                      /* f22: rejoin -- the join asked for is the standing one, after a loss */
+static unsigned sta_rejoins;
 
 static struct redwood_sta_bss *heard;           /* by the last scan that came to an end */
 static unsigned heard_count;
@@ -73,7 +77,7 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 
 	for (;;) {
 		const struct redwood_sta_ops *ops;
-		bool power = false, power_on = false, leave = false, do_join = false, do_scan = false;
+		bool power = false, power_on = false, leave = false, do_join = false, do_scan = false, rejoin = false;
 		int error = 0;
 
 		lck_mtx_lock(&sta_lock);
@@ -91,6 +95,8 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			asked_leave = false;
 		} else if (asked_join) {
 			do_join = true;
+			rejoin = sta_rejoining;
+			sta_rejoining = false;
 			join = asked_join_what;
 			bzero(&asked_join_what, sizeof(asked_join_what));
 			asked_join = false;
@@ -139,6 +145,25 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 				asked_join = true;
 			}
 			bzero(&fallback, sizeof(fallback));
+			if (rejoin) {
+				redwood_wifi_tell("wifi: the network rejoined after the link was lost: %s (error %d, try %u)\n",
+				    error == 0 ? "joined" : "not joined", error, sta_rejoins);
+			}
+			if (rejoin && error != 0) {
+				/* tried again in 5 s, unless somebody asks for something else meanwhile */
+				uint64_t deadline;
+
+				clock_interval_to_deadline(5000, NSEC_PER_MSEC, &deadline);
+				(void)lck_mtx_sleep_deadline(&sta_lock, LCK_SLEEP_DEFAULT, (event_t)&sta_rejoins, THREAD_UNINT,
+				    deadline);
+				if (sta_ops != NULL && sta_on && standing.ssid_length != 0 &&
+				    !asked_join && !asked_leave && !asked_power) {
+					asked_join_what = standing;
+					asked_join = true;
+					sta_rejoining = true;
+					sta_rejoins++;
+				}
+			}
 			lck_mtx_unlock(&sta_lock);
 		} else if (do_scan) {
 			error = ops->scan(&scan);
@@ -202,7 +227,24 @@ redwood_sta_attach(const struct redwood_sta_ops *ops)
 void
 redwood_sta_lost(int error)
 {
+	bool again = false;
+
 	redwood_apple80211_event(REDWOOD_STA_LINK, error != 0 ? error : ECONNRESET);
+	/* f22: rejoin -- the standing network (fw/network) asked for again; wifid does not know it */
+	lck_mtx_lock(&sta_lock);
+	if (redwood_f22_board() && sta_ops != NULL && sta_on && standing.ssid_length != 0 && !asked_join && !asked_leave &&
+	    !asked_power) {
+		asked_join_what = standing;
+		asked_join = true;
+		sta_rejoining = true;
+		sta_rejoins = 1;
+		again = true;
+	}
+	lck_mtx_unlock(&sta_lock);
+	if (again) {
+		redwood_wifi_tell("wifi: the link was lost (error %d): the network of fw/network asked for again\n", error);
+		thread_wakeup((event_t)&sta_ops);
+	}
 }
 
 /* ---- who wants a network ------------------------------------------------------------------------------- */

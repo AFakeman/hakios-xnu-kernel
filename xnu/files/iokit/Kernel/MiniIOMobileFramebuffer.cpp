@@ -487,6 +487,82 @@ IOMobileFramebuffer::publishModes(void)
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 static TUNABLE(uint32_t, gFlipOn, "fb_flip", 0);
+static TUNABLE(uint32_t, gVsyncOn, "fb_vsync", 0);     /* F22 Pro: flips on RDMA0's frame start */
+static bool gVsync;
+static volatile uint32_t *gRdma;
+static volatile uint32_t gVsyncs;
+static uint32_t gFlipVsync, gVsyncLastFlip, gVsyncFrames, gVsyncRepeats, gVsyncWaits, gVsyncTimeouts;
+static uint64_t gVsyncWaited, gVsyncReport;
+static bool gFlipPending;
+extern "C" kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
+extern "C" wait_result_t assert_wait_deadline(event_t event, wait_interrupt_t interruptible, uint64_t deadline);
+extern "C" kern_return_t clear_wait(thread_t thread, wait_result_t result);
+extern "C" kern_return_t thread_wakeup_prim(event_t event, boolean_t one_thread, wait_result_t result);
+
+static void
+fbVsyncIrq(__unused void * context, __unused uint32_t intid)
+{
+	uint32_t status = gRdma[1];
+
+	gRdma[1] = 0;
+	if (status & 2u) {
+		gVsyncs++;
+		thread_wakeup_prim((event_t) &gVsyncs, FALSE, THREAD_AWAKENED);
+	}
+}
+
+/* Until the flip written last has been taken by a refresh: the back picture is then free. */
+static void
+fbVsyncWait(void)
+{
+	uint64_t began = mach_absolute_time(), deadline;
+
+	if (!gFlipPending) {
+		return;
+	}
+	gFlipPending = false;
+	if (gVsyncs != gFlipVsync) {
+		return;
+	}
+	gVsyncWaits++;
+	clock_interval_to_deadline(50, NSEC_PER_MSEC, &deadline);
+	while (gVsyncs == gFlipVsync) {
+		if (mach_absolute_time() >= deadline) {
+			gVsyncTimeouts++;
+			break;
+		}
+		assert_wait_deadline((event_t) &gVsyncs, THREAD_UNINT, deadline);
+		if (gVsyncs != gFlipVsync) {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+			break;
+		}
+		thread_block(THREAD_CONTINUE_NULL);
+	}
+	gVsyncWaited += mach_absolute_time() - began;
+}
+
+static void
+fbVsyncStart(void)
+{
+	volatile uint32_t *sysirq;
+	kern_return_t kr;
+
+	if (!gVsyncOn) {
+		return;
+	}
+	gRdma = (volatile uint32_t *) ml_io_map(0x1400d000ULL, PAGE_SIZE);
+	sysirq = (volatile uint32_t *) ml_io_map(0xc53a000ULL, PAGE_SIZE);
+	if (gRdma == NULL || sysirq == NULL) {
+		return;
+	}
+	gRdma[1] = 0;
+	sysirq[0x66c / 4] |= 1u << 7;                   /* SPI 231 is active low */
+	kr = gic_v3_spi_attach(32 + 231, false, fbVsyncIrq, NULL);
+	gVsync = kr == KERN_SUCCESS;
+	redwood_keep("MiniIOMobileFramebuffer: fb_vsync: RDMA0 frame start (INTID %u) attach %d, enable %#x, sysirq %#x",
+	    32 + 231, kr, gRdma[0], sysirq[0x66c / 4]);
+}
+extern "C" { void (*redwood_display_power_hook)(int on) = NULL; }
 
 void
 IOMobileFramebuffer::flipStart(void)
@@ -501,8 +577,11 @@ IOMobileFramebuffer::flipStart(void)
 	fOvl = (volatile uint32_t *) ml_io_map(FLIP_OVL0, PAGE_SIZE);
 	scanned = fOvl != NULL ? fOvl[FLIP_OVL_L0_ADDR / 4] : 0;
 	picture = (picture + PAGE_SIZE - 1) & ~(uint64_t) (PAGE_SIZE - 1);
-	if (scanned != (uint32_t) vinfo.v_physaddr || scanned < FLIP_LK_FB_BASE ||
-	    scanned + 2 * picture > FLIP_LK_FB_BASE + FLIP_LK_FB_SIZE) {
+#define F22_LK_FB_BASE          0x7e9c0000ULL           /* F22 Pro: LK's framebuffer reservation */
+#define F22_LK_FB_SIZE          0x840000ULL
+	bool inside = (scanned >= FLIP_LK_FB_BASE && scanned + 2 * picture <= FLIP_LK_FB_BASE + FLIP_LK_FB_SIZE) ||
+	    (scanned >= F22_LK_FB_BASE && scanned + 2 * picture <= F22_LK_FB_BASE + F22_LK_FB_SIZE);
+	if (scanned != (uint32_t) vinfo.v_physaddr || !inside) {
 		IOLog("MiniIOMobileFramebuffer: fb_flip: OVL0 reads %#x, the console's framebuffer is at %#llx: "
 		    "not flipping\n", scanned, (unsigned long long) vinfo.v_physaddr);
 		return;
@@ -519,7 +598,56 @@ IOMobileFramebuffer::flipStart(void)
 	fFlipPA[1] = (uint32_t) (scanned + picture);
 	fFront = 0;
 	fFlip = true;
+	fbVsyncStart();
 	redwood_keep("MiniIOMobileFramebuffer: fb_flip: two pictures, at %#x and %#x", fFlipPA[0], fFlipPA[1]);
+	{
+		uint32_t probe = 0;
+
+		if (PE_parse_boot_argn("fb_vprobe", &probe, sizeof(probe)) && probe) {
+			volatile uint32_t *rdma = (volatile uint32_t *) ml_io_map(0x1400d000ULL, PAGE_SIZE);
+			uint64_t end, now, last[2] = {0, 0}, ns, minp[2] = {~0ULL, ~0ULL}, maxp[2] = {0, 0}, sum[2] = {0, 0};
+			uint32_t n[2] = {0, 0}, samples = 0, ovl0 = fOvl[0x8 / 4], r0 = rdma ? rdma[1] : 0, re = rdma ? rdma[0] : 0,
+			    ovlafter, rafter;
+
+			fOvl[0x8 / 4] = 0;
+			if (rdma) {
+				rdma[1] = 0;
+			}
+			ovlafter = fOvl[0x8 / 4];
+			rafter = rdma ? rdma[1] : 0;
+			nanoseconds_to_absolutetime(200 * NSEC_PER_MSEC, &end);
+			end += mach_absolute_time();
+			while ((now = mach_absolute_time()) < end) {
+				uint32_t st[2] = {fOvl[0x8 / 4] & 2u, rdma ? rdma[1] & 2u : 0};
+
+				samples++;
+				for (unsigned k = 0; k < 2; k++) {
+					if (!st[k]) {
+						continue;
+					}
+					if (k == 0) {
+						fOvl[0x8 / 4] = 0;
+					} else {
+						rdma[1] = 0;
+					}
+					if (last[k] != 0) {
+						absolutetime_to_nanoseconds(now - last[k], &ns);
+						ns /= 1000;
+						minp[k] = ns < minp[k] ? ns : minp[k];
+						maxp[k] = ns > maxp[k] ? ns : maxp[k];
+						sum[k] += ns;
+					}
+					n[k]++;
+					last[k] = now;
+				}
+				IODelay(20);
+			}
+			redwood_keep("MiniIOMobileFramebuffer: vprobe: ovl intsta %#x -> %#x after 0; rdma inten %#x intsta %#x -> %#x, con %#x %#x %#x",
+			    ovl0, ovlafter, re, r0, rafter, rdma ? rdma[4] : 0, rdma ? rdma[5] : 0, rdma ? rdma[0x2c / 4] : 0);
+			redwood_keep("MiniIOMobileFramebuffer: vprobe: %u samples; ovl frame done %u, %llu..%llu us mean %llu; rdma frame start %u, %llu..%llu us mean %llu",
+			    samples, n[0], minp[0], maxp[0], n[0] > 1 ? sum[0] / (n[0] - 1) : 0, n[1], minp[1], maxp[1], n[1] > 1 ? sum[1] / (n[1] - 1) : 0);
+		}
+	}
 }
 
 bool
@@ -1329,7 +1457,10 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	}
 	fStatWaiting += mach_absolute_time() - began;
 	began = ready = mach_absolute_time();
-	if (gOnTheBeat) {
+	if (gVsync && fFlip) {
+		fbVsyncWait();
+		began = mach_absolute_time();
+	} else if (gOnTheBeat) {
 		uint64_t period, aim, next;
 
 		nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
@@ -1427,6 +1558,28 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		fFront ^= 1;
 		fOvl[FLIP_OVL_L0_ADDR / 4] = fFlipPA[fFront];
 		__builtin_arm_dsb(0xf);
+		if (gVsync) {
+			uint32_t now = gVsyncs, since = now - gVsyncLastFlip;
+			uint64_t t = mach_absolute_time(), ns;
+
+			gFlipVsync = now;
+			gFlipPending = true;
+			if (gVsyncFrames != 0 && since > 1 && since < 4) {
+				gVsyncRepeats += since - 1;     /* refreshes that showed the frame before again */
+			}
+			gVsyncLastFlip = now;
+			gVsyncFrames++;
+			absolutetime_to_nanoseconds(t - gVsyncReport, &ns);
+			if (ns >= 5 * NSEC_PER_SEC) {
+				uint64_t waited;
+
+				absolutetime_to_nanoseconds(gVsyncWaited, &waited);
+				IOLog("MiniIOMobileFramebuffer: fb_vsync: %u refreshes, %u flips, %u frames shown twice in a run, "
+				    "%u flips waited for the one before (%llu us in all), %u timeouts\n", now, gVsyncFrames,
+				    gVsyncRepeats, gVsyncWaits, waited / 1000, gVsyncTimeouts);
+				gVsyncReport = t;
+			}
+		}
 	}
 	drawn = mach_absolute_time();
 	/*
@@ -1811,8 +1964,12 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 	case kFBMethodSwapSignal:
 	case kFBMethodSwapCancel:
 	case kFBMethodSwapCancelAll:
-	case kFBMethodRequestPowerChange:
 	case kFBMethodChangeFrameInfo:
+		return kIOReturnSuccess;
+	case kFBMethodRequestPowerChange:         /* in: 0 display off, 1 on */
+		if (redwood_display_power_hook != NULL && args->scalarInputCount >= 1) {
+			redwood_display_power_hook(in[0] != 0);
+		}
 		return kIOReturnSuccess;
 
 	case kFBMethodNotifications:                    /* in: callback (0 = off), its argument, type, 0 */
