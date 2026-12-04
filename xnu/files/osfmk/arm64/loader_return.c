@@ -59,6 +59,7 @@ extern void redwood_camera_quiesce(void);
 extern void redwood_mic_quiesce(void);
 extern void redwood_f22_touch_quiesce(void);
 extern void redwood_f22_usb_quiesce(void);
+extern void redwood_f22_audio_quiesce(void);
 extern void redwood_f22_display_restore(void);
 extern void redwood_ufs_quiesce(void);
 extern void redwood_var_save_on_return(void);   /* bsd/dev/redwood_ufs.c: the data volume into the flash */
@@ -394,6 +395,7 @@ loader_return(void)
 	redwood_mic_quiesce();          /* (what the microphones' path did, said again: it happens in the log's middle) */
 	redwood_f22_usb_quiesce();       /* F22 Pro: off the USB bus, the log no longer copied */
 	redwood_f22_touch_quiesce();     /* F22 Pro: touch I2C pins back to the controller, bus released */
+	redwood_f22_audio_quiesce();     /* F22 Pro: the speaker's amplifier powered down, I2S3 stopped */
 	redwood_f22_display_restore();   /* F22 Pro: backlight PWM back as iOS found it */
 	/*
 	 * A panic's text is first collected in the panic buffer and only later

@@ -61,6 +61,10 @@ fi
 xnu-clang -arch arm64 -isysroot "$THEOS/sdks/iPhoneOS16.5.sdk" -O1 -o obj/f22_camtest src/f22_camtest.c
 cp obj/f22_camtest root/bin/
 cp com.redwood.f22-camtest.plist root/LaunchDaemons/
+# The speaker's test (with f22_audio=3): f22_soundtest=1 runs sound_test once SpringBoard is up, its lines into the log
+xnu-clang -arch arm64 -isysroot "$THEOS/sdks/iPhoneOS16.5.sdk" -O1 -o obj/f22_soundtest src/f22_soundtest.c
+cp obj/f22_soundtest root/bin/
+cp com.redwood.f22-soundtest.plist root/LaunchDaemons/
 # OpenGL ES on the Mali (boot-arg mali=1: the reference's redwood_mali.c and RedwoodMali): Mesa with panfrost
 # (DRIVERS=softpipe,panfrost ../tools/mk-mesa.sh), src/eagl.c over it as libredwood-gl, which src/inject.c loads
 # into the window server when the RedwoodMali service is there; gl_test, run by f22_gltest with f22_gltest=1.
@@ -135,5 +139,8 @@ fi
 # init's read and mmap test file (share/pattern.bin, 300 KB, from build.sh) is left out: with it the boot image
 # no longer fits boot_a (docs/f22pro.md, "Build and run"); init's one check of it fails and nothing else needs it
 rm -f root/share/pattern.bin
+# ... and so are build.sh's test programs for what this phone does not have, which no job of the F22's runs: Metal
+# (rc.jobs.metal*), the flashlight (rc.jobs.torch), the X6826B's Wi-Fi password test and the launch snapshots
+rm -f root/bin/metal_test root/bin/torch_test root/bin/wifipw_test root/bin/snap_test
 python3 ../tools/apfs/mkapfs.py -z --plain fw -o root.apfs redwood=root | tail -1
 shasum -a 256 root.apfs

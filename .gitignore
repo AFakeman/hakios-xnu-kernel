@@ -100,6 +100,7 @@ __pycache__/
 /xnu/files/bsd/dev/redwood_gsl1691_fw.h
 /xnu/files/bsd/dev/redwood_imx219_rx.h
 /xnu/files/bsd/dev/redwood_imx219_mode.h
+/xnu/files/bsd/dev/redwood_f22audio_amp.h
 /mtkloader/*.bin
 /mtkloader/*.bin.gz
 /mtkloader/*.gz

@@ -22,6 +22,7 @@ for once over `adb`.
 | Wi-Fi | CONNSYS with the MT6631 radio, the X6826B's | `redwood_connsys.c`, `redwood_mtkwifi.c`, `redwood_sta.c` |
 | Back camera | Sony IMX219 on MIPI CSI-2 (receiver `0x11c10000`, seninf `0x1a040000`) | `redwood_imx219.c` |
 | USB | MUSB controller | `redwood_musb.c` (the kernel's log, as a serial port) |
+| Speaker | Awinic AW88395 smart amplifier (chip ID `0x2049`) on I2C7 by hand (SCL GPIO175, SDA GPIO176, address `0x34`), reset GPIO152; fed over I2S3 (GPIO36–38) by the audio front end's DL1 (`0x11220000`) | `redwood_f22audio.c` |
 
 ## What works
 
@@ -40,6 +41,8 @@ Seen on the phone with every working feature's boot arguments on ("Build and run
 - [x] Network time, and the time zone set automatically from the Wi-Fi position
 - [x] The back camera live in Camera.app (with `f22_ident=x`, the phone calling itself an iPhone X)
 - [x] The kernel's log live over USB
+- [x] The speaker: iOS's sounds through the audio server (tones, system sounds, keyboard clicks, sound files), the
+  amplifier switched on at the first sound and off 2 s after the last (`f22_audio=3`)
 - [x] Back to Android: shutting iOS down, or the loader's timer, warm-resets into Android with the log kept in pstore
 
 Partly, or with known faults:
@@ -50,8 +53,10 @@ Partly, or with known faults:
 - [ ] Automatic brightness: the switch is kept, but there is no light-sensor input
 - [ ] The back camera's picture is upside down
 - [ ] The Wi-Fi indicator always shows the weakest signal
+- [ ] The speaker plays without the amplifier's DSP (Awinic's speaker protection and tuning from the `acf`), 6 dB
+  under Android's level; a few underruns of the DL1 ring a stretch, not heard
 
-Not working or not ported: audio, both output and input; the front camera; charging; the modem (cellular);
+Not working or not ported: the microphone, the earpiece and headphones (the MT6358's codec); the front camera; charging; the modem (cellular);
 Bluetooth; Metal; sensors; RAM above 2 GiB.
 
 ## Where things live
@@ -61,13 +66,13 @@ scripts with `f22`/`f22pro` in the name.
 
 | Path | What |
 | --- | --- |
-| `xnu/redwood.patch`, `xnu/files/` | The kernel, the X6826B's and the F22 Pro's together. The F22's drivers: `bsd/dev/redwood_f22.c` (board, keypad, native UI transport, `kern.redwood.f22.*`), `redwood_gsl1691.c` (touch), `redwood_f22gpu.c` and `iokit/Kernel/RedwoodF22GPU.cpp` (the GPU bring-up), `redwood_musb.c` (the log over USB), `redwood_imx219.c` (the back camera), `bsd/sys/redwood_keyboard.h`; and its changes to the shared `redwood_*.c` |
+| `xnu/redwood.patch`, `xnu/files/` | The kernel, the X6826B's and the F22 Pro's together. The F22's drivers: `bsd/dev/redwood_f22.c` (board, keypad, native UI transport, `kern.redwood.f22.*`), `redwood_gsl1691.c` (touch), `redwood_f22gpu.c` and `iokit/Kernel/RedwoodF22GPU.cpp` (the GPU bring-up), `redwood_musb.c` (the log over USB), `redwood_imx219.c` (the back camera), `redwood_f22audio.c` (the speaker), `bsd/sys/redwood_keyboard.h`; and its changes to the shared `redwood_*.c` |
 | `mtkloader/f22loader.c`, `f22loader_start.S`, `f22dbg.h`, `f22fdt.c`, `f22board.h`, `f22identity.h`, `mkf22iphone.py` | The F22's loader (boot menu, Android by default), beside the X6826B's `mtkloader.c` as `fbdiag.c` is. `build_f22loader.sh` builds `boot_a-xnu.img`, `validate_f22loader.py` checks it |
 | `mtkloader/f22diag.c`, `f22diag_start.S`, `f22diag.ld`, `build_f22diag.sh`, `test_f22fdt.c`, `test_f22chain.py` | The first-boot diagnostic and its host tests |
 | `userland/build_f22pro.sh` | The F22's additions to `userland/root.apfs`: `src/inject_brightness.c`, `inject_keyboard.c`, `inject_location.c` (`libredwood-brightness`, `-keyboard`, `-location`), the test programs `src/f22_*.c` and their jobs `com.redwood.f22-*.plist` |
 | `userland/build_f22ui.sh` | The native programs `src/f22_hello.c` and `src/f22_ui.c` (no dyld), into `userland/obj/` |
 | `userland/src/inject.c`, `redwood_keyboard.h`, `f22_virtual_keyboard.h` | The keypad as an iOS keyboard service |
-| `tools/*_f22pro.py` | `run_test_f22pro.py` (flash, run, collect the log), `run_xnu_f22pro.py`, `wait_android_f22pro.py`, `write_span_f22pro.py` (the system span), `usblog_f22pro.py`, `prepare_accessibility_f22pro.py`; the generators `mktouchfw_f22pro.py` and `camtable_f22pro.py`. `tools/preserve_avb.py` keeps the phone's AVB metadata in a rebuilt `boot_a` |
+| `tools/*_f22pro.py` | `run_test_f22pro.py` (flash, run, collect the log), `run_xnu_f22pro.py`, `wait_android_f22pro.py`, `write_span_f22pro.py` (the system span), `usblog_f22pro.py`, `prepare_accessibility_f22pro.py`; the generators `mktouchfw_f22pro.py`, `camtable_f22pro.py` and `audiotable_f22pro.py`. `tools/preserve_avb.py` keeps the phone's AVB metadata in a rebuilt `boot_a` |
 
 The phone's own files are never in git: they are found under `F22_ROOT` ("Build and run").
 
@@ -81,6 +86,7 @@ from the phone's own Android write them, `.gitignore` keeps them out, and the dr
 | --- | --- | --- |
 | `tools/mktouchfw_f22pro.py $F22_ROOT/firmware/f22pro/unpacked/kernel.gz` | `redwood_gsl1691_fw.h`, the GSL1691's 5148-record table | `f22_touch=5` reports ENOENT: no touch |
 | `tools/camtable_f22pro.py $F22_ROOT/build/porting/f22pro/private-fw/camera/cam-on.bin $F22_ROOT/build/porting/f22pro/private-fw/camera/imx219-capture-android.txt` | `redwood_imx219_rx.h` (the MIPI receiver and seninf), `redwood_imx219_mode.h` (Android's 55 sensor writes) | `f22_cam=2` and above say so and do nothing |
+| `tools/audiotable_f22pro.py $F22_ROOT/build/porting/f22pro/private-fw/audio/aw883xx_acf.bin` (the phone's `/vendor/firmware/aw883xx_acf.bin`) | `redwood_f22audio_amp.h`, the amplifier's 46 registers of the acf's Music profile | `f22_audio=2` and `3` say so and play nothing |
 
 Run them before `xnu/apply.sh` (it copies `xnu/files/` whole, these too), or copy the headers into the tree. Also
 ignored: `fw-wifi/network` and `xnu-deps/build/connsys-fw/` (Wi-Fi), `ios165/` (Apple's files).
@@ -109,6 +115,7 @@ and Mesa as `DRIVERS=softpipe,panfrost tools/mk-mesa.sh` (meson, ninja, Homebrew
 | `firmware/f22pro/live/fdt.dtb`, `unpacked/merged-device-tree.dtb` | its device trees (the diagnostic's tests) |
 | `firmware/f22pro/stock/` | the backups `write_span_f22pro.py` checks before writing `super` |
 | `build/porting/f22pro/private-fw/camera/` | the camera captures (for the camera tables) |
+| `build/porting/f22pro/private-fw/audio/aw883xx_acf.bin` | the amplifier's configuration (for the speaker's table) |
 | `build/porting/f22pro/tools/avbtool.py`, `build/porting/f22pro/toolchain/theos/` | AOSP's avbtool, the iPhoneOS 16.5 SDK |
 | `logs/f22pro/` | where `run_test_f22pro.py` saves the logs |
 
@@ -123,6 +130,7 @@ export THEOS=$F22_ROOT/build/porting/f22pro/toolchain/theos
 python3 tools/mktouchfw_f22pro.py $F22_ROOT/firmware/f22pro/unpacked/kernel.gz
 python3 tools/camtable_f22pro.py $F22_ROOT/build/porting/f22pro/private-fw/camera/cam-on.bin \
   $F22_ROOT/build/porting/f22pro/private-fw/camera/imx219-capture-android.txt
+python3 tools/audiotable_f22pro.py $F22_ROOT/build/porting/f22pro/private-fw/audio/aw883xx_acf.bin
 xnu/apply.sh
 ./xnu-build.sh -j8 -k MEMORY_SIZE=17179869184 SYSCTL_HW_PHYSICALCPU=8 SYSCTL_HW_LOGICALCPU=8 \
   KERNEL_BUILDS_IN_PARALLEL=1 BUILD_DSYM=0
@@ -135,7 +143,7 @@ CAMERA=1 WIFI=1 userland/build_f22pro.sh
 #    (XNU_ARGS on one line: a line break inside it breaks the loader's build)
 ARGS="cpus=8 small_cores_after=0 f22_wdtfeed=1 f22_emmc=1 fbwidth=640 fbheight=960 fb_threads=1 f22_input=1 f22_fka=1"
 ARGS="$ARGS f22_touch=5 f22_backlight=1 f22_ovlclean=1 mali=1 mtk_cpufreq=4 f22_teint=1 mali_mhz=850 mali_irq=1 fb_flip=1"
-ARGS="$ARGS fb_queue=1 fb_vsync=1 fb_hz=56 connsys_step=17 f22_usb=2 f22_cam=6 f22_ident=x"
+ARGS="$ARGS fb_queue=1 fb_vsync=1 fb_hz=56 connsys_step=17 f22_usb=2 f22_cam=6 f22_ident=x f22_audio=3"
 LOADER_ONLY=0 CHECKPOINT=0 CORES=8 CORE_ORDER=0,7,6,1,2,3,4,5 ROOT_EMMC=1 MEM_SIZE=0x7fe00000ULL RETURN_AFTER=600 \
   XNU_ARGS="$ARGS" RAMDISK="$PWD/userland/root.apfs" mtkloader/build_f22loader.sh
 CHECKPOINT=0 python3 mtkloader/validate_f22loader.py
@@ -149,8 +157,9 @@ python3 tools/usblog_f22pro.py --out $F22_ROOT/logs/f22pro/run1-usb.log     # th
 
 - **`boot_a` is nearly full.** With the arguments above the image leaves a few hundred bytes of the 32 MiB partition;
   one more 2 KiB page and `preserve_avb.py` stops. For that `build_f22pro.sh` leaves init's 300 KB test file
-  (`share/pattern.bin`) out of the root.
-- After making or deleting a vendor's table, `touch` its driver (`redwood_gsl1691.c`, `redwood_imx219.c`): `make`
+  (`share/pattern.bin`) out of the root, and `build.sh`'s tests for what the F22 does not have (`metal_test`,
+  `torch_test`, `wifipw_test`, `snap_test`).
+- After making or deleting a vendor's table, `touch` its driver (`redwood_gsl1691.c`, `redwood_imx219.c`, `redwood_f22audio.c`): `make`
   does not see a header that `__has_include` did not find.
 - `run` writes `F22PRO:BOOT-XNU-ONCE` to pmsg, reboots, waits for Android and saves pstore. It takes 4–9 minutes.
 - Images built with `WIFI=1` carry the Wi-Fi passphrase: never pass one on.
@@ -194,6 +203,9 @@ All opt-in. A value that maps the X6826B's registers (`touchscreen=2`, `buttons=
 | `connsys_step=17` | Wi-Fi: the reference's Infinix MT6768 driver (`redwood_connsys.c`, `redwood_mtkwifi.c`; same CONNSYS, MT6631 radio and firmware files). Powers CONNSYS up, loads its firmware from the small image's `fw/` (`redwood_connsys.c`), scans, and joins the network in `fw/network` with WPA2; iOS's wifid, configd and the rest do DHCP, DNS and HTTPS. Needs a root image built with `WIFI=1` |
 | `f22_gpu_mhz=N` | With `f22_gpu=3` or `4`: move the GPU onto MFGPLL, stepping through 299/586/850 MHz up to N (at most 850, LK's 0.8 V), each measured by the GPU's cycle counter and checked with the job chain |
 | `f22_cam=6` | The back camera for iOS: `/dev/redwood-camera` (the reference's interface, RAW10 frames at 30 fps), plus the loader's `/arm-io/isp` and `/product/camera`. Needs a root built with `CAMERA=1` (mediaserverd and `libredwood-media`) |
+| `f22_audio=1` / `2` / `3` | The speaker (`redwood_f22audio.c`, `kern.redwood.f22.audio`): 1 only logs the AFE's clocks and registers, the pins and the amplifier's registers; 2 also sets the AFE and the amplifier up and plays 2 s of 1 kHz at −24 dBFS straight into DL1's ring, about a second after the drivers start; 3 makes the speaker the sink of `/dev/redwood-audio`, the audio server's output (`RedwoodAudio.driver`, which needs mediaserverd: `CAMERA=1`), with iOS's volume on the amplifier. Needs the amplifier's table ("The vendor's tables") |
+| `f22_audio_below=N` | With `f22_audio=2` or `3`: the amplifier's volume N eighths of a dB under the acf's Music profile (default 48, 6 dB); iOS's volume comes on top |
+| `f22_soundtest=1` | With `f22_audio=3`: once SpringBoard is up, `sound_test` plays a 3 s tone, the lock sound, a keyboard click and the fanfare (as `rc.jobs.sound`), its lines in the kernel log |
 | `f22_ident=x` | Loader: the device tree names the phone an iPhone X (iPhone10,3, D22AP, its product-id), which CMCapture needs to find a camera setup and AVFoundation to list a camera. The default stays this phone's own identity |
 | `f22_camtest=1` / `2` | With `f22_cam=6`: 1 runs `camera_test raw 60` and `camera_avtest`; 2 logs MobileGestalt's camera answers, lists AVFoundation's devices, opens Camera.app and dismisses its location prompt. With the live preview the system has frozen after 70–90 s in some runs (open) |
 | `f22_ovlclean=1` / `f22_ovllog=1` | Switch off (or only log) the OVL layers LK leaves over the framebuffer |
@@ -224,6 +236,13 @@ Measured on the phone; what a driver relies on.
   `pwm-mtk-disp.c`).
 - **Display.** OVL0 at `0x1400b000` (layer 0 scans the framebuffer), OVL0_2L at `0x1400c000`. LK's "Orange State"
   text is on an extra enabled layer (`f22_ovlclean=1`).
+- **Speaker.** LK leaves the amplifier's reset, GPIO152, in function 5 and low: the chip does not answer on I2C until
+  the pin is made a GPIO and driven high. LK leaves I2S3's BCK and LRCK in function 2 already, and the AFE's infra
+  clocks (CG3 bit 25, CG4 bit 4) ungated. Under Android the AFE plays 16-bit stereo from a 16 KiB ring in the audio
+  SRAM (`0x11221000`) and I2S3 sends it as 32-bit I2S at 48 kHz (`AFE_I2S_CON3` `0xa0b`, "Normal", not the APLL);
+  the amplifier locks to it (SYSST `0x0311`). The acf's Music profile is 46 registers, a DSP configuration (356
+  words at `0x9c80`) and DSP firmware (3956 bytes at `0x8c00`); with the DSP bypassed (SYSCTRL bit 2) the speaker
+  plays clean.
 - **Storage.** `super` is `mmcblk0p44`, 8 GiB from whole-disk byte `0x3a000000`. Both LP metadata slots allocate
   nothing past super-relative byte 4,087,844,864 (the inactive `system_b` included). The system span starts at
   super-relative `0x120000000` and is 2.5 GiB; an OTA could reclaim it.
@@ -236,7 +255,8 @@ Measured on the phone; what a driver relies on.
 
 ## Open work
 
-- Audio, output and input.
+- Audio: the microphone, the earpiece and headphones (the MT6358's codec); the amplifier's DSP firmware and
+  configuration from the acf (speaker protection, tuning) instead of the bypass.
 - The front camera; the back camera's orientation (its picture is upside down).
 - Charging.
 - The modem: calls, SMS and mobile data.
@@ -262,7 +282,11 @@ Where the F22 still differs from how `mtk` does things (each needs runs on the p
 `f22loader.c`, `f22loader_start.S`, `f22dbg.h` and `f22diag_start.S` derive from `mtk`'s `mtkloader/` at
 a962798418fa (MIT); the bounded device-tree reader (`f22fdt.c`), `tools/preserve_avb.py`, the keyboard protocol, the
 keypad decoder, the virtual keyboard service and the host tests were written for this port (MIT).
-`userland/src/f22_hello.c` derives from `userland/src/hello.c` (APSL-2.0). `f22identity.h` is the phone's own
+`userland/src/f22_hello.c` derives from `userland/src/hello.c` (APSL-2.0); `f22_soundtest.c` from `f22_gltest.c`.
+`redwood_f22audio.c` was written for the port (APSL-2.0) from register facts in MediaTek's MT6768 vendor kernel
+(`sound/soc/mediatek/mt6768`, `clk-mt6768.c`, `pinctrl-mtk-mt6768.h`) and mainline Linux's AW88395 driver
+(`sound/soc/codecs/aw88395`), and Android's register values seen on the phone; `tools/audiotable_f22pro.py` reads
+the acf's layout as that driver's `aw88395_lib.c` does. `f22identity.h` is the phone's own
 identity, written for the port; the iPhone X's (`f22_ident=x`) comes from `xnuloader/identity.h` by name
 (`mtkloader/mkf22iphone.py`, for the loader and for `inject_location.c`). The HID descriptor follows the USB HID Usage Tables. `f22board.h` holds the F22's memory map, read
 from its live device tree and boot image header, as `mtkdbg.h` holds the X6826B's; the loader's font is `mtkloader/
