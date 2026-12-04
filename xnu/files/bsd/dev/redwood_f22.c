@@ -305,7 +305,7 @@ static void f22_display_setup(void) {
  *     is high, while a finger is down (to see it lift), and once every 100 ms as a fallback that
  *     also measures how often a report arrives without the line seen high;
  *   keys: the MT6358 power key (TOPSTATUS bit 1) is the lock button, its home key (bit 3) volume up.
- *     The five matrix banks provide Home (top-left Menu), arrows, Space (OK), Escape (Back), digits
+ *     The five matrix banks provide Home (top-left Menu), arrows, Space (OK), Backspace (Back), digits
  *     and volume down.
  *     A key counts after reading the same twice in a row.
  * Raw-to-screen mapping as measured for the native UI: sx = y*640/576, sy = 959 - x*960/768. */

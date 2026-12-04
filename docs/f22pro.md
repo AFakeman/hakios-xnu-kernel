@@ -33,7 +33,7 @@ Seen on the phone with every working feature's boot arguments on ("Build and run
 - [x] iOS 16.5 from a spare span of `super` on the eMMC, to SpringBoard in about 2–2.5 minutes
 - [x] Touch, woken by its interrupt
 - [x] Keys: Power is Lock, the top-left key is Home; the keypad drives Full Keyboard Access (focus and activation on the home screen and in apps)
-- [x] The keypad types its digits 0–9 (* is Tab, # types nothing); both volume keys change the volume
+- [x] The keypad types its digits 0–9 (* is Tab, # types nothing) and Back (top right) deletes; both volume keys change the volume
 - [x] Display power with lock and wake fades; the brightness sliders in Settings and Control Center
 - [x] The GPU: CoreAnimation draws through OpenGL ES (Mesa's panfrost) on the Mali at 850 MHz, page flips on the panel's 56 Hz refresh
 - [x] Wi-Fi with WPA2, kept through the access point's key renewals and rejoined after a drop; DHCP, DNS, HTTPS
