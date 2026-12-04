@@ -304,8 +304,9 @@ static void f22_display_setup(void) {
  *   touch (needs f22_touch=5): the GSL1691 report is read over I2C only when its interrupt line
  *     is high, while a finger is down (to see it lift), and once every 100 ms as a fallback that
  *     also measures how often a report arrives without the line seen high;
- *   keys: the MT6358 power key (TOPSTATUS bit 1) is the lock button. The five matrix banks
- *     provide Home (top-left Menu), arrows, Space (OK), Escape (Back), digits and volume down.
+ *   keys: the MT6358 power key (TOPSTATUS bit 1) is the lock button, its home key (bit 3) volume up.
+ *     The five matrix banks provide Home (top-left Menu), arrows, Space (OK), Escape (Back), digits
+ *     and volume down.
  *     A key counts after reading the same twice in a row.
  * Raw-to-screen mapping as measured for the native UI: sx = y*640/576, sy = 959 - x*960/768. */
 extern int redwood_f22_touch_start(uint32_t out[4]);
@@ -364,7 +365,7 @@ static void f22_input_thread(__unused void *p, __unused wait_result_t w) {
     uint32_t st[4] = {0}, fingers = 0, x = 0, y = 0, polls = 0, reads = 0, int_reads = 0, fallback_hits = 0,
         flagged = 0, errors = 0, downs = 0, logged = 0;
     int touch, pwr = -1;
-    struct f22_key_state keys[F22_MATRIX_KEYS] = {{0}}, power = {0};
+    struct f22_key_state keys[F22_MATRIX_KEYS] = {{0}}, power = {0}, volume_up = {0};
     lck_mtx_lock(&f22_mutex);
     touch = redwood_f22_touch_start(st);
     if (!keypad) keypad = ml_io_map(0x10010000, 0x1000);
@@ -412,8 +413,11 @@ static void f22_input_thread(__unused void *p, __unused wait_result_t w) {
             errors++;
         }
         /* A failed PMIC read is not a release. Keep its last state until a good sample. */
-        if (pwr >= 0 && f22_key_changed(&power, pwr == 1)) {
+        if (pwr >= 0 && f22_key_changed(&power, pwr & 1)) {
             redwood_touch_post(power.down ? REDWOOD_BUTTON_DOWN : REDWOOD_BUTTON_UP, REDWOOD_BUTTON_LOCK, 0, 0);
+        }
+        if (pwr >= 0 && f22_key_changed(&volume_up, (pwr & 2) != 0)) {
+            redwood_touch_post(volume_up.down ? REDWOOD_BUTTON_DOWN : REDWOOD_BUTTON_UP, REDWOOD_BUTTON_VOLUME_UP, 0, 0);
         }
         for (unsigned i = 0; i < F22_MATRIX_KEYS; i++) {
             const struct f22_key_binding *binding = &f22_bindings[i];

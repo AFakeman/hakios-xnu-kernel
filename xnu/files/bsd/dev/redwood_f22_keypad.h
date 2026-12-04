@@ -11,7 +11,7 @@
 #define F22_MATRIX_KEYS 72
 struct f22_key_binding { uint16_t button, usage; };
 static const struct f22_key_binding f22_bindings[F22_MATRIX_KEYS] = {
-    [0]  = {REDWOOD_BUTTON_VOLUME_DOWN, 0},
+    [0]  = {REDWOOD_BUTTON_VOLUME_DOWN, 0}, /* volume up is the MT6358 home key */
     [2]  = {0, 0x51}, /* down */
     [3]  = {0, 0x4f}, /* right */
     [6]  = {0, 0x50}, /* left */
@@ -23,13 +23,17 @@ static const struct f22_key_binding f22_bindings[F22_MATRIX_KEYS] = {
     [30] = {0, 0x2b}, /* * -> Tab: enter focus / advance between groups */
     [33] = {0, 0x25}, /* 8 */
     [34] = {0, 0x24}, /* 7 */
-    [57] = {0, 0x23}, /* 6 */
-    [58] = {0, 0x27}, /* 0 */
-    [61] = {0, 0x22}, /* 5 */
-    [62] = {0, 0x21}, /* 4 */
-    [66] = {0, 0x20}, /* 3 */
-    [70] = {0, 0x1f}, /* 2 */
-    [71] = {0, 0x1e}, /* 1 */
+    /* The three lower rows answer one index below the device tree's map
+     * (its 57/58, 61/62, 66/67, 70/71): seen on the phone, key 1 at 70,
+     * 4 at 61, 0 at 57, # at 66; nothing ever came from 71, 62, 58 or 67.
+     * # (66) has no key of its own in HID page 7 and stays unbound. */
+    [56] = {0, 0x23}, /* 6 */
+    [57] = {0, 0x27}, /* 0 */
+    [60] = {0, 0x22}, /* 5 */
+    [61] = {0, 0x21}, /* 4 */
+    [65] = {0, 0x20}, /* 3 */
+    [69] = {0, 0x1f}, /* 2 */
+    [70] = {0, 0x1e}, /* 1 */
 };
 
 /* Two equal samples to change state; a held key emits one down, then one up.

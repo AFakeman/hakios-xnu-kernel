@@ -312,11 +312,12 @@ int redwood_f22_touch_poll(int force,uint32_t out[4]) {
     bus_release();
     return ok?0:EIO;
 }
-/* The MT6358 power key: TOPSTATUS (0x28) bit 1, clear while down (as redwood_mtkkeys.c).
- * 1 down, 0 up, -1 unreadable. */
+/* The MT6358's keys in TOPSTATUS (0x28), each clear while down: bit 1 the power key (as redwood_mtkkeys.c),
+ * bit 3 the home key, which on the F22 is volume up (its device tree's kpd-sw-rstkey, 0x73).
+ * Returns bit 0 power down, bit 1 volume up down; -1 unreadable. */
 int redwood_f22_pwrkey(void);
 int redwood_f22_pwrkey(void) {
     uint16_t top=0;
     if(!pwrap||!pmic_read(0x28,&top))return -1;
-    return (top&2u)?0:1;
+    return ((top&2u)?0:1)|((top&8u)?0:2);
 }

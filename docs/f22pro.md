@@ -16,7 +16,7 @@ for once over `adb`.
 | Panel | 640×960, 32 bpp, refreshed every 17.85 ms (56 Hz); LK's framebuffer at `0x7e9c0000` | `MiniIOMobileFramebuffer.cpp` |
 | Backlight | display PWM at `0x1100e000` | `redwood_f22.c` |
 | Touch | GSL1691 on bit-banged I2C (SDA GPIO82, SCL GPIO83, address `0x40`), reset GPIO52, interrupt GPIO1 (EINT 1), power VLDO28 | `redwood_gsl1691.c` |
-| Keys | keypad matrix at `0x10010000` (map: the device tree's `kpd-hw-init-map`); power key on the MT6358 | `redwood_f22.c` |
+| Keys | keypad matrix at `0x10010000` (map: the device tree's `kpd-hw-init-map`, its lower rows one index lower); power key and volume up on the MT6358 | `redwood_f22.c` |
 | GPU | Mali-G52 MC2 (GPU_ID `0x74021000`) | the X6826B's `redwood_mali.c` (`mali=1`); `redwood_f22gpu.c` for bring-up tests |
 | Storage | eMMC on MSDC0 (`0x11230000`), PIO | `redwood_emmc.c` |
 | Wi-Fi | CONNSYS with the MT6631 radio, the X6826B's | `redwood_connsys.c`, `redwood_mtkwifi.c`, `redwood_sta.c` |
@@ -33,6 +33,7 @@ Seen on the phone with every working feature's boot arguments on ("Build and run
 - [x] iOS 16.5 from a spare span of `super` on the eMMC, to SpringBoard in about 2–2.5 minutes
 - [x] Touch, woken by its interrupt
 - [x] Keys: Power is Lock, the top-left key is Home; the keypad drives Full Keyboard Access (focus and activation on the home screen and in apps)
+- [x] The keypad types its digits 0–9 (* is Tab, # types nothing); both volume keys change the volume
 - [x] Display power with lock and wake fades; the brightness sliders in Settings and Control Center
 - [x] The GPU: CoreAnimation draws through OpenGL ES (Mesa's panfrost) on the Mali at 850 MHz, page flips on the panel's 56 Hz refresh
 - [x] Wi-Fi with WPA2, kept through the access point's key renewals and rejoined after a drop; DHCP, DNS, HTTPS
@@ -48,7 +49,6 @@ Partly, or with known faults:
 - [ ] With `f22_ident=x`, Home + Lock takes no screenshot
 - [ ] Automatic brightness: the switch is kept, but there is no light-sensor input
 - [ ] The back camera's picture is upside down
-- [ ] The keypad: its number keys are mapped to the wrong digits, and only one of the two volume keys is mapped
 - [ ] The Wi-Fi indicator always shows the weakest signal
 
 Not working or not ported: audio, both output and input; the front camera; charging; the modem (cellular);
@@ -217,7 +217,8 @@ Measured on the phone; what a driver relies on.
   raw X = p2 | (p3&15)<<8; on screen x = rawY·640/576, y = 959 − rawX·960/768. The interrupt line pulses rather
   than holding a level; the input thread keeps a 10 ms poll as a fallback.
 - **Keys.** `KP_MEM1..5` at `0x04`–`0x14` of the keypad; a bit is clear while its key is down. Index 16 is OK, 12
-  Back. The power key is the MT6358's TOPSTATUS (`0x28`) bit 1, clear while down.
+  Back. Keys 1–6, 0 and # answer one index below the device tree's map (1 at 70, not 71); 7–9 and * where it says.
+  The power key is the MT6358's TOPSTATUS (`0x28`) bit 1, volume up (its home key) bit 3, each clear while down.
 - **Backlight.** Enable at `0x00` bit 0, CON_1 at `0x1c` = high width << 16 | period; LK leaves `0x3ff03ff` (full).
   Writes take effect once BLS_DEBUG (`0x80`) bits 0–1 bypass the shadow registers (the MT8183 layout of Linux's
   `pwm-mtk-disp.c`).
@@ -240,7 +241,6 @@ Measured on the phone; what a driver relies on.
 - Charging.
 - The modem: calls, SMS and mobile data.
 - Bluetooth (on CONNSYS, beside Wi-Fi).
-- The keypad's map: the number keys give the wrong digits; both volume keys mapped.
 - The Wi-Fi signal strength, which iOS always shows at its weakest.
 - Boot time: eMMC PIO (about 14 MB/s) and zlib; MSDC DMA or an uncompressed image.
 - Automatic brightness (no light-sensor input yet); Metal and DVFS on the GPU; RAM above 2 GiB.
