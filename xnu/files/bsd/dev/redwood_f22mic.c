@@ -18,8 +18,9 @@
  * 0x350/0x358/0x35c). The values are what Android's registers held while it recorded. The codec's registers are the
  * PMIC's, reached through the PMIC wrapper (0x1000d000) as redwood_f22gpu.c reaches them.
  *
- * Seen on the phone: the room as Android hears it (RMS about 100 of 32768 with music playing), and iOS recording it.
- * While the speaker plays, even silence, the samples carry the amplifier's noise (Android's do not): open work.
+ * Seen on the phone: the room as Android hears it (RMS about 100 of 32768 with music playing), and iOS recording it
+ * while the speaker plays. The AFE's clocks are set up only when the AFE is off (here and in redwood_f22audio.c):
+ * set up again while the other runs, the update of the clock muxes slips MTKAIF and the samples come bit-shifted.
  *
  * f22_mic=1   read only: the codec's and the AFE's registers, the pins. "f22mic:" lines.
  * f22_mic=2   ... and 5 s heard 20 s after the drivers start, each second's peak and RMS in the log; then all down again.
@@ -264,7 +265,8 @@ static void codec_down(void) {                   /* mt6358_amic_disable() and th
 
 /* The AFE's side (mtk_dai_adda_hw_params(), set_mtkaif_rx(), the ADDA supplies, VUL12). */
 static void afe_up(void) {
-    afe_clocks_on();
+    if (!(rd(afe, 0x010) & 1u)) afe_clocks_on();  /* not again while DL1 (redwood_f22audio.c) runs: the clock
+                                                   * muxes' update slips the microphone's MTKAIF */
     for (uint32_t o = 0; o < HW_BYTES; o += 4) *(volatile uint32_t *)(hw_ring + o) = 0;
     if (!in_sram)
         for (uint32_t o = 0; o < HW_BYTES; o += 64) __asm__ volatile("dc civac, %0" :: "r"(hw_ring + o) : "memory");
@@ -497,6 +499,7 @@ static void for_ios(void) {
         t0 = mach_absolute_time();
         bool ok = path_up();
         say("f22mic: iOS records (%u): the path up (codec writes %s)\n", state[S_OPEN], ok ? "ok" : "FAILED");
+        sleep_us(50000);                        /* the codec's start, near full scale (Android's too), left out */
         at = hw_pos();
         while (ios_wants && !quiesced) {
             sleep_us(TICK_US);

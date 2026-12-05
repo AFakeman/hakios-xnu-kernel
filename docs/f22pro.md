@@ -47,6 +47,9 @@ Seen on the phone with every working feature's boot arguments on ("Build and run
   sounds, keyboard clicks, sound files), through the amplifier's DSP (Awinic's speaker protection and tuning, the
   acf's firmware and configuration, loaded at boot), the amplifier switched on at the first sound and off 2 s after
   the last (`f22_audio=3`)
+- [x] The microphone: iOS records it as an application does (`record_test`, AVAudioRecorder through the built-in
+  microphone), with the speaker playing at the same time; the kernel hears the room as Android does (RMS about 100
+  of 32768) (`f22_mic=3`)
 - [x] Charging from an enumerated USB host (500 mA input) and a detected CDP (1500 mA input), with positive battery
   current and an increasing fuel-gauge counter;
   battery percentage, voltage, current and charging state reach iOS through its power source (`f22_charge=2`);
@@ -64,11 +67,6 @@ Partly, or with known faults:
 - [ ] The speaker plays 6 dB under Android's level (`f22_audio_below`); the amplifier's DSP runs without Android's
   monitor (VMAX lowered as the battery runs down) and its feedback is not read; a few underruns of the DL1 ring a
   stretch, not heard
-- [ ] The microphone: iOS records it as an application does (`record_test`, AVAudioRecorder through the built-in
-  microphone, `f22_mic=3`), and the kernel hears the room as Android does (RMS about 100 of 32768). But while the
-  speaker is on, which iOS keeps it during a recording, the samples carry the amplifier's noise (bursts near full
-  scale with its DSP, a steady near-full-scale signal with the DSP bypassed); Android, playing silence while it
-  records, is clean. The first moments of each recording carry the codec's start (also under Android)
 
 Not working or not ported: wired headphones (the MT6358's codec); the front camera; the modem
 (cellular); Bluetooth; Metal; sensors; RAM above 2 GiB.
@@ -159,6 +157,7 @@ CAMERA=1 WIFI=1 userland/build_f22pro.sh
 ARGS="cpus=8 small_cores_after=0 f22_wdtfeed=1 f22_emmc=1 fbwidth=640 fbheight=960 fb_threads=1 f22_input=1 f22_fka=1"
 ARGS="$ARGS f22_touch=5 f22_backlight=1 f22_ovlclean=1 mali=1 mtk_cpufreq=4 f22_teint=1 mali_mhz=850 mali_irq=1 fb_flip=1"
 ARGS="$ARGS fb_queue=1 fb_vsync=1 fb_hz=56 connsys_step=17 f22_usb=2 f22_cam=6 f22_ident=x f22_audio=3 f22_charge=2"
+ARGS="$ARGS f22_mic=3"
 LOADER_ONLY=0 CHECKPOINT=0 CORES=8 CORE_ORDER=0,7,6,1,2,3,4,5 ROOT_EMMC=1 MEM_SIZE=0x7fe00000ULL RETURN_AFTER=600 \
   XNU_ARGS="$ARGS" RAMDISK="$PWD/userland/root.apfs" mtkloader/build_f22loader.sh
 CHECKPOINT=0 python3 mtkloader/validate_f22loader.py
@@ -222,6 +221,7 @@ All opt-in. A value that maps the X6826B's registers (`touchscreen=2`, `buttons=
 | `f22_cam=6` | The back camera for iOS: `/dev/redwood-camera` (the reference's interface, RAW10 frames at 30 fps), plus the loader's `/arm-io/isp` and `/product/camera`. Needs a root built with `CAMERA=1` (mediaserverd and `libredwood-media`) |
 | `f22_audio=1` / `2` / `3` | The speaker (`redwood_f22audio.c`, `kern.redwood.f22.audio`): 1 only logs the AFE's clocks and registers, the pins and the amplifier's registers; 2 also sets the AFE and the amplifier up and plays 2 s of 1 kHz at −24 dBFS straight into DL1's ring, about a second after the drivers start; 3 makes the speaker the sink of `/dev/redwood-audio`, the audio server's output (`RedwoodAudio.driver`, which needs mediaserverd: `CAMERA=1`), with iOS's volume on the amplifier. Needs the amplifier's table ("The vendor's tables") |
 | `f22_audio_dsp=0` | With `f22_audio=2` or `3`: the amplifier's DSP bypassed, the samples played as they come (also what a table made before the DSP was taken does) |
+| `f22_audio_dump=1` | With `f22_audio=3`: every amplifier register Android's driver lists, at the start and end of each stretch of playing (to compare with Android's) |
 | `f22_audio_below=N` | With `f22_audio=2` or `3`: the amplifier's volume N eighths of a dB under the acf's Music profile (default 48, 6 dB); iOS's volume comes on top |
 | `f22_soundtest=1` | With `f22_audio=3`: once SpringBoard is up, `sound_test` plays a 3 s tone, the lock sound, a keyboard click and the fanfare (as `rc.jobs.sound`), its lines in the kernel log |
 | `f22_soundtest=2` | With `f22_mic=3`: once SpringBoard is up, a 1 s tone, then `record_test` records 5 s (AVAudioRecorder through the built-in microphone) and says how loud each tenth of a second was; its lines in the kernel log, said again every 15 s |
@@ -278,7 +278,10 @@ Measured on the phone; what a driver relies on.
   AFE_ADDA_MTKAIF_CFG0 is `0x22b4`; with the pad register unwritten the AFE's MTKAIF monitors stay still and VUL12
   fills with zeros. Android puts VUL12's ring in the audio SRAM when it records alone and in DRAM while DL1 has the
   SRAM; DRAM works here too (cache lines invalidated before each read). Both Android and the port see a spike near
-  full scale in the first moments after the codec comes up.
+  full scale in the first moments after the codec comes up; `f22_mic=3` leaves the first 50 ms out. The AFE's
+  clock setup (infra gates, `audio_sel`, `aud_intbus_sel` and `CLK_CFG_UPDATE`) is done only when the AFE is off:
+  done again by the speaker's start while the microphone runs, it slips MTKAIF, and the samples come shifted by a
+  few bits, a different number each time (RMS 4000–25000 of 32768, bursts where the room is loud).
 - **Storage.** `super` is `mmcblk0p44`, 8 GiB from whole-disk byte `0x3a000000`. Both LP metadata slots allocate
   nothing past super-relative byte 4,087,844,864 (the inactive `system_b` included). The system span starts at
   super-relative `0x120000000` and is 2.5 GiB; an OTA could reclaim it.
@@ -303,8 +306,7 @@ Measured on the phone; what a driver relies on.
 
 ## Open work
 
-- Audio: the microphone while the speaker is on (the amplifier as Android sets it, so that it does not reach the
-  microphone), and the codec's start left out of a recording; wired headphones (the MT6358's codec); the speaker at
+- Audio: wired headphones (the MT6358's codec); the speaker at
   Android's full level; the acf's Receiver profile for calls.
 - The front camera; the back camera's orientation (its picture is upside down).
 - Charging: verify USB suspend/resume, DCP wall supplies and unclassified adapters on the phone; run a full

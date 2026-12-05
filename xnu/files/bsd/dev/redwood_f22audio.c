@@ -365,6 +365,30 @@ static void amp_log(const char *when) {
     printf("\n");
 }
 
+/* f22_audio_dump=1: every register Android's driver lists, as its regmap dump shows them, at the start of each
+ * stretch and before its end (to compare with Android's while it plays). */
+static uint32_t dump_regs;
+static void amp_dump(const char *when) {
+    static const uint8_t regs[] = {
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12,
+        0x13, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x38, 0x39, 0x40, 0x41, 0x42,
+        0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x60, 0x61,
+        0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75,
+        0x76, 0x77, 0x78, 0x79, 0x7a, 0x7b,
+    };
+    if (!dump_regs) return;
+    for (unsigned i = 0; i < N(regs); i += 12) {
+        char line[200];
+        int at = snprintf(line, sizeof(line), "f22audio: amp regs %s:", when);
+        for (unsigned j = i; j < i + 12 && j < N(regs); j++) {
+            uint16_t v = 0;
+            at += snprintf(line + at, sizeof(line) - (size_t)at, amp_read(regs[j], &v) ? " %02x=%04x" : " %02x=NAK",
+                regs[j], v);
+        }
+        printf("%s\n", line);
+    }
+}
+
 /* The volume field of SYSCTRL2: 6 dB steps from bit 6 up, eighths of a dB under 48 in the low six bits. */
 static uint16_t vol_field(uint32_t below) {
     if (below > 90 * 8) below = 90 * 8;
@@ -500,7 +524,8 @@ static const struct { uint16_t at; uint32_t v; } afe_setup[] = {
 
 static bool afe_running;
 static void afe_start(void) {
-    afe_clocks_on();
+    if (!(rd(afe, 0x010) & 1u)) afe_clocks_on();  /* not again while VUL12 (redwood_f22mic.c) runs: the clock
+                                                   * muxes' update slips the microphone's MTKAIF */
     for (unsigned i = 0; i < N(afe_setup); i++) wr(afe, afe_setup[i].at, afe_setup[i].v);
     for (uint32_t o = 0; o < RING_BYTES; o += 4) wr(sram, o, 0);
     pin_set_mode(PIN_BCK, 2);
@@ -569,6 +594,7 @@ static void play_stretch(void) {
     redwood_audio_volume(&below, &muted, &gen0);
     state[S_STARTS]++;
     printf("f22audio: playing (amp SYSST %#x, volume %#x)\n", state[S_SYSST], state[S_VOLREG]);
+    amp_dump("playing");
     for (;;) {
         uint64_t idle = 0;
         uint32_t hw = hw_frame(), ahead = (wpos + RING_FRAMES - hw) % RING_FRAMES, want;
@@ -594,6 +620,7 @@ static void play_stretch(void) {
         sleep_us(TICK_US);
     }
     state[S_PLAYED] += played;
+    amp_dump("before stop");
     amp_stop();
     { uint16_t st = 0; if (amp_read(SYSST, &st)) state[S_SYSST] = st; }
     bus_give();
@@ -697,6 +724,7 @@ void redwood_f22_audio_init(void) {
         PE_parse_boot_argn("f22_audio_dsp", &want, sizeof(want));
         dsp_wanted = AMP_DSP && want;
     }
+    PE_parse_boot_argn("f22_audio_dump", &dump_regs, sizeof(dump_regs));
     state[S_LEVEL] = level;
     afe = ml_io_map(AFE_PA, 0x1000);
     sram = ml_io_map(SRAM_PA, RING_BYTES);
