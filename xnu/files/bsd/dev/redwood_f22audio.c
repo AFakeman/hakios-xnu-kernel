@@ -28,13 +28,17 @@
  * made into redwood_f22audio_amp.h by tools/audiotable_f22pro.py and never kept in git (as the camera's tables).
  * Without it f22_audio=1 still reads the chip; 2 and 3 say so and do nothing.
  *
- * What is not done yet, compared with Android: the amplifier's DSP (Awinic's speaker protection and tuning, the
- * acf's DSP firmware and configuration) is bypassed, so the speaker plays the samples as they come, at a level
- * kept under Android's (f22_audio_below); the microphone, the earpiece and headphones (the MT6358's codec).
+ * The amplifier's DSP (Awinic's speaker protection and tuning) runs the acf's firmware and configuration, as
+ * mainline's aw88395_dev_fw_update and aw88395_dev_start load and start them: the configuration's voltage
+ * calibration made from the chip's eFuses, the speaker's resistance from the phone's aw_cali.bin, a crc32c over
+ * them; the DSP checks the CRC once and runs (its watchdog counts). Not done, compared with Android: the monitor that
+ * lowers VMAX as the battery runs down, and the feedback the amplifier sends back (I2S0's input) is not read.
+ * Still to do: the microphone (the MT6358's codec).
  *
  * f22_audio=1   read only: the clocks, the AFE, the pins; the amplifier's ID and state over I2C. "f22audio:" lines.
- * f22_audio=2   ... then the AFE and the amplifier up, 2 s of a 1 kHz tone at -24 dBFS, everything down again.
+ * f22_audio=2   ... then the AFE and the amplifier up, 2 s of a 1 kHz tone at -24 dBFS, everything down again; twice.
  * f22_audio=3   the speaker as the sink of /dev/redwood-audio: up at the first write, down 2 s after the last.
+ * f22_audio_dsp=0     the DSP bypassed, as before it was loaded: the samples as they come.
  * f22_audio_below=N   the amplifier's volume N eighths of a dB under the profile's (default 48: 6 dB); iOS's volume
  *               comes on top (REDWOOD_AUDIO_SET_VOLUME).
  * kern.redwood.f22.audio: 16 words of state (level, chip ID, SYSST, SYSCTRL, frames played, underruns, ...).
@@ -58,11 +62,18 @@ void redwood_f22_audio_quiesce(void);
 
 struct amp_reg { uint8_t at; uint16_t v; };
 #if __has_include("redwood_f22audio_amp.h")
-#include "redwood_f22audio_amp.h"       /* static const struct amp_reg amp_music[] */
+#include "redwood_f22audio_amp.h"       /* amp_music[], amp_dsp_fw[], amp_dsp_cfg[], AMP_CALI_RE */
 #define AMP_TABLE 1
 #else
 #define AMP_TABLE 0
 static const struct amp_reg amp_music[1];
+#endif
+#ifdef AMP_CALI_RE
+#define AMP_DSP 1
+#else
+#define AMP_DSP 0                       /* no table, or one from before the DSP was taken */
+static const uint16_t amp_dsp_fw[1], amp_dsp_cfg[1];
+#define AMP_CALI_RE 0
 #endif
 #define N(a) (sizeof(a) / sizeof((a)[0]))
 
@@ -195,6 +206,15 @@ static bool amp_bits(uint8_t reg, uint16_t mask, uint16_t v) {
 #define SYSCTRL     0x04
 #define SYSCTRL2    0x05
 #define I2SCFG1     0x07
+#define HAGCCFG7    0x0f                        /* bit 15: the DSP checks its configuration's CRC */
+#define I2SCFG3     0x12                        /* bit 0: the voltage sense from the speaker (1) or the DAC (0) */
+#define DBGCTRL     0x13                        /* bit 3: the DSP memory's clock, the PLL (1) or the oscillator */
+#define DSPMADD     0x40
+#define DSPMDAT     0x41
+#define WDT         0x42                        /* bits 0..7: the DSP's watchdog count, not 0 while it runs */
+#define EFRH        0x78                        /* eFuses: the voltage sense's gain, bits 0..9 */
+#define EFRM2       0x79                        /* ... the current sense's, bits 0..9; the DAC's, bits 10..15 */
+#define ST_DSPS     (1u << 12)                  /* SYSST: the DSP in trouble (its CRC, at the check) */
 #define PWDN        (1u << 0)
 #define AMPPD       (1u << 1)
 #define DSPBY       (1u << 2)
@@ -203,8 +223,139 @@ static bool amp_bits(uint8_t reg, uint16_t mask, uint16_t v) {
 #define ST_RUN      0x0311u                     /* ... switching, boost finished */
 #define ST_FAULT    0x480au                     /* under-voltage, boost over-current, over-current, over-temperature */
 
+/* --- the amplifier's DSP (mainline aw88395_device.c): its memory through DSPMADD (the address) and DSPMDAT (the
+ * word there, the address going up by one each time); the firmware at 0x8c00, the configuration at 0x9c80. --- */
+#define DSP_FW_ADDR  0x8c00u
+#define DSP_CFG_ADDR 0x9c80u
+#define CFG_VCALB    (0x9cf7u - DSP_CFG_ADDR)
+#define CFG_RE       (0x9d00u - DSP_CFG_ADDR)   /* 32 bits, low half first: ohms << 12 */
+#define CFG_RA       (0x9d02u - DSP_CFG_ADDR)
+#define CFG_CRC      (0x9f42u - DSP_CFG_ADDR)   /* crc32c of the words before it */
+static uint16_t dsp_cfg[N(amp_dsp_cfg)];
+static bool dsp_wanted, dsp_loaded, dsp_crc_ok;
+
+/* Many words in one transfer each 64 words, as mainline's regmap_raw_write. */
+static bool dsp_write_words(uint16_t at, const uint16_t *w, unsigned n) {
+    for (unsigned k = 0; k < n; k += 64) {
+        unsigned m = n - k < 64 ? n - k : 64;
+        int ok = amp_write(DSPMADD, (uint16_t)(at + k)) && start_bus() && send_byte(AMP_ADDR << 1) && send_byte(DSPMDAT);
+        for (unsigned i = 0; ok && i < m; i++) ok = send_byte(w[k + i] >> 8) && send_byte(w[k + i] & 0xff);
+        stop_bus();
+        if (!ok) { state[S_I2CERR]++; return false; }
+    }
+    uint16_t id;
+    return amp_read(0x00, &id);                 /* as mainline after each DSP access */
+}
+static bool dsp_read(uint16_t at, uint16_t *v) {
+    uint16_t id;
+    return amp_write(DSPMADD, at) && amp_read(DSPMDAT, v) && amp_read(0x00, &id);
+}
+
+static uint32_t crc32c(const uint16_t *w, unsigned words) {
+    uint32_t c = 0xffffffffu;
+    for (unsigned i = 0; i < words * 2; i++) {
+        c ^= (i & 1) ? w[i / 2] >> 8 : w[i / 2] & 0xff;
+        for (unsigned b = 0; b < 8; b++) c = (c >> 1) ^ (0x82f63b78u & (0u - (c & 1)));
+    }
+    return c ^ 0xffffffffu;
+}
+
+static int16_t sext(uint32_t v, unsigned bits) {
+    v &= (1u << bits) - 1;
+    return (int16_t)((v & (1u << (bits - 1))) ? v - (1u << bits) : v);
+}
+
+/* The configuration as it goes to the chip: the voltage calibration made from the chip's eFuses (aw_dev_set_vcalb),
+ * the speaker's calibrated resistance (AMP_CALI_RE), and the CRC over them both. */
+static bool dsp_make_cfg(void) {
+    uint16_t sel = 0, efrh = 0, efrm2 = 0;
+    int32_t icalk, vcalk, vcalb;
+    memcpy(dsp_cfg, amp_dsp_cfg, sizeof(dsp_cfg));
+    if (!amp_read(I2SCFG3, &sel) || !amp_read(EFRH, &efrh) || !amp_read(EFRM2, &efrm2)) return false;
+    icalk = 1000 + sext(efrm2, 10);
+    if (sel & 1) {
+        vcalk = 1000 + sext(efrh, 10);
+        vcalb = 4096 * 16500 / 3667 * icalk / vcalk * dsp_cfg[CFG_VCALB];
+    } else {
+        vcalk = 1000 + 2 * sext(efrm2 >> 10, 6);
+        vcalb = 4096 * 11790 / 3667 * icalk / vcalk * dsp_cfg[CFG_VCALB];
+    }
+    dsp_cfg[CFG_VCALB] = (uint16_t)(vcalb >> 12);
+    if (AMP_CALI_RE > 4000 && AMP_CALI_RE < 15000) {
+        uint32_t ra = ((uint32_t)dsp_cfg[CFG_RA] | (uint32_t)dsp_cfg[CFG_RA + 1] << 16) * 1000 >> 12;
+        uint32_t re = (((uint32_t)AMP_CALI_RE + ra) << 12) / 1000;
+        dsp_cfg[CFG_RE] = (uint16_t)re;
+        dsp_cfg[CFG_RE + 1] = (uint16_t)(re >> 16);
+    }
+    uint32_t crc = crc32c(dsp_cfg, CFG_CRC);
+    dsp_cfg[CFG_CRC] = (uint16_t)crc;
+    dsp_cfg[CFG_CRC + 1] = (uint16_t)(crc >> 16);
+    printf("f22audio: dsp: vcalb %#x (sense %s, eFuses %#x %#x), re %#x%04x, crc %#x\n", dsp_cfg[CFG_VCALB],
+        (sel & 1) ? "speaker" : "dac", efrh, efrm2, dsp_cfg[CFG_RE + 1], dsp_cfg[CFG_RE], crc);
+    return true;
+}
+
+/* With the DSP bypassed and its memory on the oscillator (aw88395_dev_fw_update). Powered up meanwhile (the amplifier
+ * itself still down), as mainline is when it loads them: it writes the profile's SYSCTRL, power-down off. Powered down,
+ * the chip holds the clock line low at the first access to the DSP's memory, and DSPMADD reads 0 (seen on the phone). */
+static bool dsp_load(void) {
+    uint16_t v = 0, w = 0;
+    bool ok;
+    if (!dsp_make_cfg()) return false;
+    amp_bits(SYSCTRL, PWDN, 0);
+    sleep_us(2000);
+    amp_bits(DBGCTRL, 1u << 3, 0);
+    ok = amp_write(DSPMADD, 0x5555) && amp_read(DSPMADD, &v) && v == 0x5555 &&
+        amp_write(DSPMADD, 0xaaaa) && amp_read(DSPMADD, &w) && w == 0xaaaa;
+    if (!ok) printf("f22audio: dsp: DSPMADD does not hold what is written (%#x, %#x; %u bus errors)\n", v, w,
+        state[S_I2CERR]);
+    ok = ok && dsp_write_words(DSP_FW_ADDR, amp_dsp_fw, N(amp_dsp_fw)) &&
+        dsp_write_words(DSP_CFG_ADDR, dsp_cfg, N(dsp_cfg));
+    amp_bits(DBGCTRL, 1u << 3, 1u << 3);
+    amp_bits(SYSCTRL, PWDN, PWDN);
+    return ok;
+}
+
+/* Ten firmware words, spread over it, read back (aw_dev_dsp_fw_check). */
+static bool dsp_fw_check(void) {
+    for (unsigned k = 0; k < 10; k++) {
+        unsigned at = k * (N(amp_dsp_fw) / 10);
+        uint16_t v = 0;
+        if (!dsp_read((uint16_t)(DSP_FW_ADDR + at), &v) || v != amp_dsp_fw[at]) {
+            printf("f22audio: dsp: firmware word %#x reads %#x, not %#x\n", DSP_FW_ADDR + at, v, amp_dsp_fw[at]);
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Once the amplifier is on (aw88395_dev_start): the CRC checked once, then the DSP run and its watchdog seen. */
+static bool dsp_run(void) {
+    uint16_t st = 0, wdt = 0;
+    unsigned i;
+    amp_bits(SYSCTRL, DSPBY, DSPBY);
+    if (!dsp_fw_check()) return false;
+    if (!dsp_crc_ok) {
+        amp_bits(HAGCCFG7, 1u << 15, 1u << 15);
+        amp_bits(SYSCTRL, DSPBY, 0);
+        sleep_us(5000);
+        for (i = 0; i < 2 && amp_read(SYSST, &st) && (st & ST_DSPS); i++) sleep_us(1000);
+        if (st & ST_DSPS) { printf("f22audio: dsp: CRC check failed, SYSST %#x\n", st); return false; }
+        amp_bits(HAGCCFG7, 1u << 15, 0);
+        dsp_crc_ok = true;
+    }
+    amp_bits(SYSCTRL, DSPBY, DSPBY);
+    amp_bits(SYSCTRL, DSPBY, 0);
+    sleep_us(1000);
+    for (i = 0; i < 5 && amp_read(WDT, &wdt) && !(wdt & 0xff); i++) sleep_us(2000);
+    if (!(wdt & 0xff)) { printf("f22audio: dsp: not running (WDT %#x)\n", wdt); return false; }
+    amp_read(SYSST, &st);
+    printf("f22audio: dsp: running (WDT %#x, SYSST %#x)\n", wdt, st);
+    return true;
+}
+
 static void amp_log(const char *when) {
-    static const uint8_t regs[] = {0x00, 0x01, 0x02, 0x04, 0x05, 0x06, 0x07, 0x21, 0x22};
+    static const uint8_t regs[] = {0x00, 0x01, 0x02, 0x04, 0x05, 0x06, 0x07, 0x0f, 0x13, 0x21, 0x22, 0x40, 0x42};
     printf("f22audio: amp %s:", when);
     for (unsigned i = 0; i < N(regs); i++) {
         uint16_t v = 0;
@@ -226,9 +377,12 @@ static bool amp_set_volume(uint32_t below) {
     return amp_bits(SYSCTRL2, 0xffc0, (uint16_t)(v << 6));
 }
 
-/* Reset, the profile's registers with everything powered down, muted and the DSP bypassed. */
+/* Reset, the profile's registers with everything powered down, muted and the DSP bypassed, and the DSP's firmware
+ * and configuration loaded (2 s over this bus: f22_audio=3 does it when it starts, not at the first sound). The DSP's
+ * memory lasts through power-down, so once it is loaded later stretches start from here without a reset. */
 static bool amp_prepare(void) {
     uint16_t id = 0, v = 0;
+    if (dsp_loaded) return amp_set_volume(base_below + 90 * 8);
     pin_set_mode(PIN_RST, 0);                   /* LK leaves it in function 5, low: the chip held in reset */
     pin_out(PIN_RST, 0);
     sleep_us(2000);
@@ -250,6 +404,13 @@ static bool amp_prepare(void) {
         if (v != want && amp_music[i].at != 0x03)
             printf("f22audio: amp: register %#x reads %#x, written %#x\n", amp_music[i].at, v, want);
     }
+    if (dsp_wanted) {
+        uint64_t t0 = mach_absolute_time(), ns = 0;
+        dsp_loaded = dsp_load();
+        absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+        printf("f22audio: dsp: %s in %llu ms\n", dsp_loaded ? "loaded" : "NOT loaded, bypassed", ns / 1000000);
+        dsp_crc_ok = false;
+    }
     return amp_set_volume(base_below + 90 * 8);  /* the lowest until it plays */
 }
 
@@ -265,6 +426,12 @@ static bool amp_start(uint32_t below) {
     sleep_us(1000);
     for (i = 0; i < 10 && amp_read(SYSST, &st) && (st & ST_RUN) != ST_RUN; i++) sleep_us(2000);
     if ((st & ST_RUN) != ST_RUN || (st & ST_FAULT)) { printf("f22audio: amp: SYSST %#x after start\n", st); goto fail; }
+    if (dsp_loaded && !dsp_run()) {
+        amp_bits(SYSCTRL, DSPBY, DSPBY);
+        dsp_loaded = false;                     /* reset and loaded again next time */
+        state[S_FAULTS]++;
+    }
+    if (dsp_loaded) amp_bits(I2SCFG1, 1, 1);   /* the feedback (current and voltage) out to the SoC */
     amp_read(SYSINT, &st);                      /* read away */
     amp_set_volume(below);
     amp_bits(SYSCTRL, HMUTE, 0);
@@ -282,6 +449,7 @@ fail:
 static void amp_stop(void) {
     amp_bits(SYSCTRL, HMUTE, HMUTE);
     sleep_us(4000);
+    amp_bits(I2SCFG1, 1, 0);
     amp_bits(SYSCTRL, AMPPD, AMPPD);
     amp_bits(SYSCTRL, PWDN, PWDN);
 }
@@ -434,6 +602,11 @@ static void play_stretch(void) {
 }
 
 static void feeder_thread(__unused void *p, __unused wait_result_t w) {
+    if (dsp_wanted) {                           /* the DSP loaded now, not at the first sound: it takes 2 s */
+        bus_take();
+        if (!quiesced) amp_prepare();
+        bus_give();
+    }
     for (;;) {
         lck_mtx_lock(&fifo_lock);
         while (!feeder_wanted) {
@@ -492,6 +665,8 @@ static void tone_test(void) {
 static void test_thread(__unused void *p, __unused wait_result_t w) {
     sleep_us(1000000);
     tone_test();
+    sleep_us(1000000);
+    tone_test();                                /* again: the DSP already loaded, or loaded again */
 }
 
 void redwood_f22_audio_quiesce(void) {
@@ -499,6 +674,7 @@ void redwood_f22_audio_quiesce(void) {
     if (!afe) return;
     if (bus_held) {
         amp_write(SYSCTRL, (uint16_t)(PWDN | AMPPD | DSPBY | HMUTE));
+        amp_bits(I2SCFG1, 1, 0);
         bus_give();
     }
     if (afe_running) afe_stop();
@@ -516,14 +692,20 @@ void redwood_f22_audio_init(void) {
     thread_t thread;
     if (!PE_parse_boot_argn("f22_audio", &level, sizeof(level)) || level < 1 || level > 3 || !redwood_f22_board()) return;
     PE_parse_boot_argn("f22_audio_below", &base_below, sizeof(base_below));
+    {
+        uint32_t want = 1;
+        PE_parse_boot_argn("f22_audio_dsp", &want, sizeof(want));
+        dsp_wanted = AMP_DSP && want;
+    }
     state[S_LEVEL] = level;
     afe = ml_io_map(AFE_PA, 0x1000);
     sram = ml_io_map(SRAM_PA, RING_BYTES);
     gpio = ml_io_map(0x10005000, 0x1000);
     topck = ml_io_map(0x10000000, 0x1000);
     infra = ml_io_map(0x10001000, 0x1000);
-    printf("f22audio: level %u, amp table %s (%u registers), %u/8 dB under the profile\n", level,
-        AMP_TABLE ? "built in" : "MISSING", AMP_TABLE ? (unsigned)N(amp_music) : 0, base_below);
+    printf("f22audio: level %u, amp table %s (%u registers), %u/8 dB under the profile, DSP %s\n", level,
+        AMP_TABLE ? "built in" : "MISSING", AMP_TABLE ? (unsigned)N(amp_music) : 0, base_below,
+        dsp_wanted ? "on" : AMP_DSP ? "bypassed (f22_audio_dsp=0)" : "bypassed (no firmware in the table)");
     afe_log("at boot");
     if (level == 1) {
         bus_take();
