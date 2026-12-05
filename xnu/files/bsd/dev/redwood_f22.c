@@ -460,12 +460,14 @@ static void f22_input_thread(__unused void *p, __unused wait_result_t w) {
 extern void redwood_f22_gpu_init(void);
 extern void redwood_f22_camera_init(void);
 extern void redwood_f22_audio_init(void);
+extern void redwood_f22_mic_init(void);
 void redwood_f22_input_init(void) {
     thread_t thread;
     f22_display_setup();
     redwood_f22_gpu_init();              /* f22_gpu=1/2, redwood_f22_gpu.c */
     redwood_f22_camera_init();           /* f22_cam=1, redwood_f22_camera.c */
     redwood_f22_audio_init();            /* f22_audio=N, redwood_f22audio.c */
+    redwood_f22_mic_init();              /* f22_mic=N, redwood_f22mic.c */
     if (!f22_enabled("f22_input")) return;
     if (kernel_thread_start(f22_input_thread, NULL, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     else printf("f22input: cannot start the input thread\n");

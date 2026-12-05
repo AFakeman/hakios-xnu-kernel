@@ -61,7 +61,10 @@ fi
 xnu-clang -arch arm64 -isysroot "$THEOS/sdks/iPhoneOS16.5.sdk" -O1 -o obj/f22_camtest src/f22_camtest.c
 cp obj/f22_camtest root/bin/
 cp com.redwood.f22-camtest.plist root/LaunchDaemons/
-# The speaker's test (with f22_audio=3): f22_soundtest=1 runs sound_test once SpringBoard is up, its lines into the log
+# The speaker's test (with f22_audio=3): f22_soundtest=1 runs sound_test once SpringBoard is up, its lines into the log;
+# the microphone's (with f22_mic=3): f22_soundtest=2 runs record_test, which records only with the entitlement in
+# src/record_test.entitlements
+../tools/ldid-codesign.sh -Ssrc/record_test.entitlements root/bin/record_test
 xnu-clang -arch arm64 -isysroot "$THEOS/sdks/iPhoneOS16.5.sdk" -O1 -o obj/f22_soundtest src/f22_soundtest.c
 cp obj/f22_soundtest root/bin/
 cp com.redwood.f22-soundtest.plist root/LaunchDaemons/
@@ -142,5 +145,9 @@ rm -f root/share/pattern.bin
 # ... and so are build.sh's test programs for what this phone does not have, which no job of the F22's runs: Metal
 # (rc.jobs.metal*), the flashlight (rc.jobs.torch), the X6826B's Wi-Fi password test and the launch snapshots
 rm -f root/bin/metal_test root/bin/torch_test root/bin/wifipw_test root/bin/snap_test
+# ... and the X6826B's system tests that no job runs (CoreGraphics, copy-on-write surfaces, the keychain, fonts, shared
+# memory, APFS mmap, volume listing), for the microphone's driver
+rm -f root/bin/cg_test root/bin/cow_test root/bin/keychain_test root/bin/font_test root/bin/shm_test \
+	root/bin/apfs_mmap_test root/bin/vol_ls
 python3 ../tools/apfs/mkapfs.py -z --plain fw -o root.apfs redwood=root | tail -1
 shasum -a 256 root.apfs

@@ -513,7 +513,7 @@ static void afe_start(void) {
 static void afe_stop(void) {
     wr(afe, 0x010, rd(afe, 0x010) & ~2u);       /* DL1 off */
     wr(afe, 0x04c, rd(afe, 0x04c) & ~1u);       /* I2S3 off */
-    wr(afe, 0x010, rd(afe, 0x010) & ~1u);
+    if (!(rd(afe, 0x010) & (1u << 9))) wr(afe, 0x010, rd(afe, 0x010) & ~1u);  /* unless VUL12 records */
     pin_set_mode(PIN_BCK, 0);
     pin_set_mode(PIN_LRCK, 0);
     pin_set_mode(PIN_DO, 0);

@@ -62,7 +62,7 @@ index a4d25040f38f..aad72993d139 100644
  kern_debug.o_INCFLAGS += -I$(SRCROOT)/osfmk
  
 diff --git a/bsd/conf/files b/bsd/conf/files
-index 44274016a4cf..8c8c12021270 100644
+index 44274016a4cf..8c8ce3cee0f5 100644
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
 @@ -109,6 +109,50 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
@@ -147,7 +147,7 @@ index 44274016a4cf..8c8c12021270 100644
  bsd/kern/kern_event.c			standard
  bsd/kern/kern_control.c			optional networking
  bsd/kern/kern_exec.c			standard
-@@ -594,3 +648,14 @@ bsd/skywalk/packet/packet_kern.c		optional skywalk
+@@ -594,3 +648,15 @@ bsd/skywalk/packet/packet_kern.c		optional skywalk
  bsd/skywalk/packet/pbufpool.c			optional skywalk
  bsd/skywalk/packet/pbufpool_kern.c		optional skywalk
  bsd/dev/cpu_copy_in_cksum_gen.c			optional skywalk
@@ -162,6 +162,7 @@ index 44274016a4cf..8c8c12021270 100644
 +
 +bsd/dev/redwood_imx219.c	standard
 +bsd/dev/redwood_f22audio.c	standard
++bsd/dev/redwood_f22mic.c	standard
 diff --git a/bsd/dev/arm/km.c b/bsd/dev/arm/km.c
 index fd7a94b20794..69eaceedd248 100644
 --- a/bsd/dev/arm/km.c
